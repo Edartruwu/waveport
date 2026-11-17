@@ -42,7 +42,7 @@ use waveport_runtime::compute::Compute;
 use waveport_runtime::context::ToolDef;
 use waveport_runtime::session::{
     Brain, Ended, Parts, Rebuilt, Request, Session, SessionEvent, SessionInput, SessionSpec,
-    StartError, StateRule, StateStats, StoreBroken, Tap,
+    Standing, StartError, StateRule, StateStats, StoreBroken, Tap,
 };
 use waveport_testkit::fakes::{
     FakeTransport, FakeTransportBuilder, LlmStep, LoudVad, MemoryJournal, Said, ScriptedLlm,
@@ -1386,6 +1386,28 @@ async fn what_is_asked_as_a_caller_joins_finds_the_caller_there() {
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].last_user(), Some("hello"));
     assert_eq!(running.utterances(), [("Hello.".to_owned(), false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_has_yet_to_run_does_not_say_it_rests() {
+    let world = World::new(
+        &[],
+        ScriptedLlm::replies(vec![vec![LlmStep::say("Hello.")]]),
+    );
+    let transport = FakeTransport::sound_card().join(0, CALLER);
+    let mut running = Running::start(&world, transport).await;
+    let standing = Arc::new(Standing::default());
+    running.session.report_to(Arc::clone(&standing));
+    // Opened and not run, it has yet to see its caller join, and so
+    // cannot know what it has to do. Whoever asks then whether it can
+    // be stopped is told it cannot.
+    assert!(!standing.at_rest());
+    assert_eq!(standing.next_seq(), Seq(1));
+
+    // Once it has run, it rests, with the joining counted.
+    assert_eq!(running.until(1_000).await, None);
+    assert!(standing.at_rest());
+    assert_eq!(standing.next_seq(), Seq(2));
 }
 
 #[tokio::test(start_paused = true)]
