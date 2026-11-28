@@ -38,60 +38,69 @@ source = "huggingface.co/pipecat-ai/smart-turn-v3, revision f766f81"
 
 # ONNX Runtime, the library that runs the two models. It is loaded when the
 # program starts, from a file, and is not linked into it: the builds are the
-# project's own, from its release page, one for each platform the gates run
-# on. The version is the one the density spike measured.
+# project's own, one for each platform the gates run on, and the version is
+# the one the density spike measured.
+#
+# They are taken out of the project's package on nuget.org, which holds the
+# four in one archive. The release page they were first taken from, on
+# GitHub, has answered 404 since 17 November 2026, with the repository. The
+# files for Linux and Windows are those of that page byte for byte, so their
+# digests are the ones the density spike ran with. The one for macOS is of
+# the same release and signed with Microsoft's Developer ID, but is not the
+# file of that page, so its digest is new. A package on nuget.org is never
+# replaced once it is published.
 [[asset]]
 name = "libonnxruntime.so"
-url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-linux-x64-1.31.1.tgz"
+url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg"
 sha256 = "a96f132e5eb5ca04e23a7d2fc1078fb95aa591e8d71d0f237702ece3a1e0f4ea"
 size = 29345384
 license = "MIT"
-source = "github.com/microsoft/onnxruntime, release v1.31.1"
+source = "nuget.org/packages/Microsoft.ML.OnnxRuntime, version 1.31.1"
 platform = "linux-x86_64"
 
 [asset.archive]
-sha256 = "c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9"
-size = 11413655
-member = "onnxruntime-linux-x64-1.31.1/lib/libonnxruntime.so.1.31.1"
+sha256 = "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a"
+size = 159626394
+member = "runtimes/linux-x64/native/libonnxruntime.so"
 
 [[asset]]
 name = "libonnxruntime.so"
-url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-linux-aarch64-1.31.1.tgz"
+url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg"
 sha256 = "7e17c55d675be73f67a218dbecb55522395f61dafb3da03ebc7ade56a4c2f813"
 size = 25266408
 license = "MIT"
-source = "github.com/microsoft/onnxruntime, release v1.31.1"
+source = "nuget.org/packages/Microsoft.ML.OnnxRuntime, version 1.31.1"
 platform = "linux-aarch64"
 
 [asset.archive]
-sha256 = "5317505e2da99be65f8e2775ba3c2afd6d2961fd78aba1bd8f56159f48820c78"
-size = 10332381
-member = "onnxruntime-linux-aarch64-1.31.1/lib/libonnxruntime.so.1.31.1"
+sha256 = "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a"
+size = 159626394
+member = "runtimes/linux-arm64/native/libonnxruntime.so"
 
 [[asset]]
 name = "libonnxruntime.dylib"
-url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-osx-arm64-1.31.1.tgz"
-sha256 = "17500d6b1e37e70f43a2c57d94233a1bc29fbcb297be0a5f8c7c13184f3307ba"
-size = 44797256
+url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg"
+sha256 = "2685dc296147c47b0dbd8e0615547b12fc0c445d158d1f374cbd0705d9626fdc"
+size = 44830288
 license = "MIT"
-source = "github.com/microsoft/onnxruntime, release v1.31.1"
+source = "nuget.org/packages/Microsoft.ML.OnnxRuntime, version 1.31.1"
 platform = "macos-aarch64"
 
 [asset.archive]
-sha256 = "2e1344a1926ee50eb25b38153cb6992c3567515aef0e677a1a520a1798896d6f"
-size = 36936435
-member = "onnxruntime-osx-arm64-1.31.1/lib/libonnxruntime.1.31.1.dylib"
+sha256 = "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a"
+size = 159626394
+member = "runtimes/osx-arm64/native/libonnxruntime.dylib"
 
 [[asset]]
 name = "onnxruntime.dll"
-url = "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-win-x64-1.31.1.zip"
+url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg"
 sha256 = "cb2fa518b18356617f6f9f460c012501da2819ec7e5c1d80bd8f5de20492db0c"
 size = 17253728
 license = "MIT"
-source = "github.com/microsoft/onnxruntime, release v1.31.1"
+source = "nuget.org/packages/Microsoft.ML.OnnxRuntime, version 1.31.1"
 platform = "windows-x86_64"
 
 [asset.archive]
-sha256 = "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c"
-size = 82929944
-member = "onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll"
+sha256 = "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a"
+size = 159626394
+member = "runtimes/win-x64/native/onnxruntime.dll"

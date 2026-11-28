@@ -10,8 +10,9 @@
 //! other: a shared library is such a file. And an entry can say that its
 //! address serves an archive of which one member is the file: the archive
 //! is checked against its own digest, the member is taken out with the
-//! system's `tar`, checked against the entry's, and the archive is
-//! discarded.
+//! system's `tar`, or with `unzip` where the archive is a zip and the
+//! system's `tar` may not read one, checked against the entry's, and the
+//! archive is discarded.
 
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -201,21 +202,46 @@ fn tar() -> std::path::PathBuf {
     "tar".into()
 }
 
+/// Whether `archive` is a zip archive, by the first bytes of it.
+fn is_zip(archive: &Path) -> Result<bool> {
+    let mut first = [0_u8; 4];
+    let mut file =
+        std::fs::File::open(archive).context(format!("could not open {}", archive.display()))?;
+    Ok(file.read_exact(&mut first).is_ok() && first == *b"PK\x03\x04")
+}
+
 /// Takes `member` out of `archive` and leaves it at `to`. Returns whether
 /// that worked.
+///
+/// A zip archive is opened with `unzip`, except on Windows: the `tar`
+/// of Linux does not read one, and the one Windows comes with does.
 fn extract(archive: &Path, member: &str, to: &Path) -> Result<bool> {
     let scratch = to.with_extension("unpack");
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).context(format!("could not create {}", scratch.display()))?;
-    let status = std::process::Command::new(tar())
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&scratch)
-        .arg(member)
-        .stdin(Stdio::null())
-        .status()
-        .context("could not run `tar`; it is needed to unpack assets")?;
+    let status = if !cfg!(windows) && is_zip(archive)? {
+        std::process::Command::new("unzip")
+            .arg("-q")
+            .arg(archive)
+            .arg(member)
+            .arg("-d")
+            .arg(&scratch)
+            .stdin(Stdio::null())
+            .status()
+            .context(
+                "could not run `unzip`; it is needed to unpack assets that come in a zip archive",
+            )?
+    } else {
+        std::process::Command::new(tar())
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&scratch)
+            .arg(member)
+            .stdin(Stdio::null())
+            .status()
+            .context("could not run `tar`; it is needed to unpack assets")?
+    };
     let unpacked = scratch.join(member);
     let moved = status.success() && unpacked.is_file() && std::fs::rename(&unpacked, to).is_ok();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -416,7 +442,8 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        Archive, Asset, Lock, applies, digest, extract, invalid, is_member, matches, platform, tar,
+        Archive, Asset, Lock, applies, digest, extract, invalid, is_member, is_zip, matches,
+        platform, tar,
     };
 
     fn asset() -> Asset {
@@ -505,6 +532,96 @@ mod tests {
         // A member that is not there.
         assert!(!extract(&archive, "pack/lib/missing", &dir.join("none.part")).unwrap());
         assert!(!dir.join("none.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CRC-32 as zip archives have it.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// A zip archive of `files`, stored as they are, as the format's
+    /// specification lays one out.
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let at = u32::try_from(out.len()).unwrap();
+            let (crc, size) = (crc32(data), u32::try_from(data.len()).unwrap());
+            let name_len = u16::try_from(name.len()).unwrap();
+            // The local header, then the file.
+            out.extend(0x0403_4b50_u32.to_le_bytes());
+            out.extend([20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend(crc.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend(name_len.to_le_bytes());
+            out.extend(0_u16.to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend(*data);
+            // Its entry in the directory at the end.
+            central.extend(0x0201_4b50_u32.to_le_bytes());
+            central.extend([20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            central.extend(crc.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend(name_len.to_le_bytes());
+            central.extend([0; 12]);
+            central.extend(at.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let (at, length) = (
+            u32::try_from(out.len()).unwrap(),
+            u32::try_from(central.len()).unwrap(),
+        );
+        let count = u16::try_from(files.len()).unwrap();
+        out.extend(&central);
+        out.extend(0x0605_4b50_u32.to_le_bytes());
+        out.extend([0; 4]);
+        out.extend(count.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend(length.to_le_bytes());
+        out.extend(at.to_le_bytes());
+        out.extend([0; 2]);
+        out
+    }
+
+    #[test]
+    fn one_file_is_taken_out_of_a_zip_archive() {
+        let dir = std::env::temp_dir().join(format!("xtask-assets-unzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("pack.nupkg");
+        std::fs::write(
+            &archive,
+            zip(&[
+                ("runtimes/linux-x64/native/libx.so", b"abc"),
+                ("runtimes/win-x64/native/x.dll", b"not wanted"),
+            ]),
+        )
+        .unwrap();
+        assert!(is_zip(&archive).unwrap());
+
+        let to = dir.join("libx.so.part");
+        assert!(extract(&archive, "runtimes/linux-x64/native/libx.so", &to).unwrap());
+        assert!(matches(&asset(), &to).unwrap());
+        assert!(!dir.join("libx.so.unpack").exists());
+        assert!(!extract(&archive, "runtimes/missing", &dir.join("none.part")).unwrap());
+        assert!(!dir.join("none.part").exists());
+        // A file that is no zip is not taken for one.
+        std::fs::write(dir.join("not.tar"), "abc").unwrap();
+        assert!(!is_zip(&dir.join("not.tar")).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
