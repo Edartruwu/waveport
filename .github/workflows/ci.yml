@@ -275,6 +275,14 @@ jobs:
         working-directory: sdks/js
       - run: npm test
         working-directory: sdks/js
+      # The transport for the client of Pipecat's, which runs on the
+      # client above and takes it from where it is here.
+      - run: npm ci
+        working-directory: sdks/pipecat-transport
+      - run: npm run check
+        working-directory: sdks/pipecat-transport
+      - run: npm test
+        working-directory: sdks/pipecat-transport
       - run: cargo build --locked -p waveportd --example stand_in
       # The models that listen: see the `test` job.
       - uses: actions/cache@v6.1.0
@@ -289,6 +297,9 @@ jobs:
         working-directory: sdks/pipecat-stock
       - run: node test/run.js --daemon ../../target/debug/examples/stand_in
         working-directory: sdks/pipecat-stock
+      # And that client on the transport of this repository.
+      - run: node test/browser/run.js --daemon ../../target/debug/examples/stand_in
+        working-directory: sdks/pipecat-transport
 
   # The single required check. It fails unless every job above succeeded.
   ci-ok:

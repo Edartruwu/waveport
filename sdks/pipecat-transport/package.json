@@ -1,0 +1,35 @@
+{
+  "name": "@waveport/pipecat-transport",
+  "version": "0.1.0",
+  "description": "A transport for Pipecat's JavaScript client over a Waveport daemon's own signalling: a call that comes back, another way where none gets through, and what was played said as it is played.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js",
+    "./gateway": "./src/gateway.js"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "check": "tsc --project tsconfig.json && tsc --project tsconfig.test.json",
+    "test": "node --test --test-force-exit --test-timeout=20000 \"test/*.test.js\"",
+    "browser": "node test/browser/run.js --daemon ../../target/debug/examples/stand_in"
+  },
+  "dependencies": {
+    "@waveport/client": "file:../js"
+  },
+  "peerDependencies": {
+    "@pipecat-ai/client-js": "^1.16.0"
+  },
+  "devDependencies": {
+    "@pipecat-ai/client-js": "1.16.0",
+    "@types/node": "24.19.2",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

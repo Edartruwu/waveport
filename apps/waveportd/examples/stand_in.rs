@@ -17,7 +17,9 @@
 //! recogniser hears "What time is it right now?", the agent answers "It
 //! is ten past three. Goodbye!", and ends the call. Its voice is a
 //! tone. The stand-ins have answers for as many sessions as
-//! `--sessions` says, one after another, and none after that.
+//! `--sessions` says, one after another, and none after that. A session
+//! that whoever called leaves before the agent has answered takes
+//! nothing from the one after it.
 //!
 //! It is for trying the page the daemon serves without a key, and for
 //! the tests of the JavaScript client, which run a browser against it.
@@ -87,15 +89,17 @@ impl Providers {
             .map(|_| answer(&SAID, Some("end_call")))
             .collect();
         // The daemon keeps its connection to the synthesiser from one
-        // session to the next, and may open another: each connection has
-        // a voice for every session, which greets and then answers.
-        let voices: Vec<WsStep> = (0..sessions)
-            .flat_map(|_| [greeted(), spoken()].concat())
-            .collect();
+        // session to the next, and not every session has the agent say
+        // everything: whoever called may leave once they are greeted.
+        // The synthesiser says what it is asked for, whenever it is
+        // asked: one that greeted and answered by turns would have the
+        // answer ready for the next session's greeting, and that
+        // session would be greeted with nothing.
+        let voices = [greeted(), spoken()].concat();
         Self {
             stt: WsServer::start(vec![WsStep::script(HEARD); sessions]).await,
             llm: HttpServer::start(answers).await,
-            tts: WsServer::start(vec![voices; sessions]).await,
+            tts: WsServer::answering(voices).await,
         }
     }
 

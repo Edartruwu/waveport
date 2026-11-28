@@ -153,7 +153,7 @@ voice.stop();                                  // the client goes on
 - **Echo.** The microphone is asked for with the echo of what is played taken out of it (`echoCancellation: true`), which leaves how much is taken out to the browser. `voice.settings` says what the browser gave. `constraints` in the options of `Voice.open` asks for something else, and `microphone` gives a stream in place of the browser's, or none (`null`). [`voice.hears`](#another-microphone-or-none) gives it another while it is on the line.
 - **A voice with no microphone sends nothing**, where one that is muted sends silence: its session hears nobody.
 
-`worklet.js` is loaded by its address, beside `audio.js`. Where a bundler moves it, `Voice.open(format, { worklet })` says where it is.
+`worklet.js` is loaded by its address, beside `audio.js`. A bundler does not carry it along: an application that is bundled serves the file (the package exports it as `@waveport/client/worklet.js`) and says where it is, with `Voice.open(format, { worklet })` or as `voice: { worklet }` in the options of `call`.
 
 ### Browsers
 

@@ -27,7 +27,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -35,6 +34,17 @@ import { parseArgs } from "node:util";
 import { build } from "esbuild";
 
 import { Chrome, NODE, calledAt, chrome, daemon } from "../../js/test/support/browser.js";
+import {
+  Application,
+  QUESTION,
+  RTVI,
+  SAID_BY_AN_AGENT,
+  WRITTEN,
+  follows,
+  hasSessions,
+  makes,
+  served,
+} from "../../js/test/support/pipecat.js";
 
 /** How long the whole of it may take. */
 const ALL_WITHIN = 180_000;
@@ -49,30 +59,6 @@ const { values: asked } = parseArgs({
   },
 });
 
-/** The version of RTVI the gateway speaks. */
-const RTVI = "2.3.0";
-
-/** What the agent says first, is asked and answers, as the stand-ins have it. */
-const GREETING = "Good morning.";
-const QUESTION = "What time is it right now?";
-const ANSWER = "It is ten past three. Goodbye!";
-
-/** What a client writes, which is not what the recogniser hears. */
-const WRITTEN = "What time is it, please?";
-
-/** What a client tells its application of what an agent says. */
-const SAID_BY_AN_AGENT = [
-  "onBotStartedSpeaking",
-  "onBotStoppedSpeaking",
-  "onBotLlmStarted",
-  "onBotLlmStopped",
-  "onBotLlmText",
-  "onBotTtsStarted",
-  "onBotTtsStopped",
-  "onBotTtsText",
-  "onBotOutput",
-];
-
 /** Where the package is, and the packages it is a test of. */
 const HERE = join(import.meta.dirname, "..");
 const CLIENT = "@pipecat-ai/client-js";
@@ -84,11 +70,10 @@ function installed(name) {
 }
 
 /**
- * Serves the page from an address of its own, as an application's is.
- *
- * @returns {Promise<{ address: string, close: () => Promise<void> }>}
+ * The page, bundled as an application's build would bundle it, at an
+ * address of its own.
  */
-async function served() {
+async function page() {
   const bundled = await build({
     entryPoints: [join(HERE, "page/stock.js")],
     bundle: true,
@@ -97,24 +82,10 @@ async function served() {
     write: false,
     logLevel: "silent",
   });
-  const pages = new Map([
-    ["/", ["text/html; charset=utf-8", await readFile(join(HERE, "page/index.html"))]],
-    ["/stock.js", ["text/javascript; charset=utf-8", bundled.outputFiles[0].contents]],
-  ]);
-  const server = createServer((request, response) => {
-    const page = pages.get(new URL(request.url ?? "/", "http://page").pathname);
-    if (page === undefined) {
-      response.writeHead(404).end();
-    } else {
-      response.writeHead(200, { "Content-Type": page[0], "Cache-Control": "no-store" }).end(page[1]);
-    }
+  return served({
+    "/": ["text/html; charset=utf-8", await readFile(join(HERE, "page/index.html"))],
+    "/stock.js": ["text/javascript; charset=utf-8", bundled.outputFiles[0].contents],
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(undefined)));
-  const { port } = /** @type {import("node:net").AddressInfo} */ (server.address());
-  return {
-    address: `http://127.0.0.1:${port}`,
-    close: () => new Promise((resolve) => server.close(() => resolve(undefined))),
-  };
 }
 
 /**
@@ -157,95 +128,6 @@ const KEEPS_WHAT_IS_ASKED = `(() => {
   };
 })()`;
 
-/** What the page says of where it is, for whoever reads that something did not come about. */
-const SHOWN = `({
-  state: window.stock?.client?.state,
-  told: window.stock?.told.map(([name, first]) => name + " " + JSON.stringify(first ?? "").slice(0, 80)).slice(-40),
-  asked: window.asked,
-  peers: window.peers.map((peer) => peer.connectionState),
-})`;
-
-/**
- * What comes of `promise` on the page, which is to come within a
- * moment: a client that waits for ever for its server says nothing.
- *
- * @param {Chrome} browser
- * @param {string} promise
- * @param {string} what What is waited for, for whoever reads that it did not come.
- * @returns {Promise<any>}
- */
-async function comes(browser, promise, what) {
-  const came = await browser.does(`Promise.race([
-    (${promise}).then(
-      (value) => ({ came: true, value }),
-      (refused) => ({ came: false, why: String(refused?.stack ?? refused) }),
-    ),
-    new Promise((resolve) => setTimeout(() => resolve({ came: false, why: "nothing came of it" }), 20000)),
-  ])`);
-  if (came.came !== true) {
-    const page = await browser.does(`JSON.stringify(${SHOWN}, null, 1)`);
-    throw new Error(`${what} did not come about: ${came.why}\n${page}\n${browser.noted.join("\n")}`);
-  }
-  return came.value;
-}
-
-/** Whether the client was told `name`, at least `times` times. */
-const told = (name, times = 1) =>
-  `window.stock.told.filter(([name]) => name === ${JSON.stringify(name)}).length >= ${times}`;
-
-/**
- * What the client told its application under `name`: what each call
- * was given first.
- *
- * @param {Chrome} browser
- * @param {string} name
- * @returns {Promise<any[]>}
- */
-function tellings(browser, name) {
-  return browser.does(
-    `window.stock.told.filter(([name]) => name === ${JSON.stringify(name)}).map(([, first]) => first ?? null)`,
-  );
-}
-
-/**
- * The names of what the client told its application, in order.
- *
- * @param {Chrome} browser
- * @returns {Promise<string[]>}
- */
-function names(browser) {
-  return browser.does("window.stock.told.map(([name]) => name)");
-}
-
-/**
- * The sessions the daemon has.
- *
- * @param {string} address
- * @returns {Promise<any[]>}
- */
-async function sessions(address) {
-  const answered = await fetch(`${address}/v1/sessions`);
-  return (await answered.json()).sessions;
-}
-
-/**
- * Waits until the daemon has `count` sessions.
- *
- * @param {string} address
- * @param {number} count
- */
-async function hasSessions(address, count) {
-  const began = Date.now();
-  for (;;) {
-    const has = await sessions(address);
-    if (has.length === count) {
-      return has;
-    }
-    assert.ok(Date.now() - began < 10_000, `the daemon has ${JSON.stringify(has)}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
-
 /** What the page asked the daemon: how, where and what was answered. */
 const asks = (browser) => browser.does("window.asked");
 
@@ -268,117 +150,44 @@ async function wasHeard(browser) {
 }
 
 /**
- * The client is ready on a call: its server answered that it was, in
- * the version the gateway speaks, and it was told nothing went wrong.
+ * The client took the end of its call for what it was, and not for a
+ * network that failed: it let go of its call, and made no other.
  *
  * @param {Chrome} browser
- * @param {any} ready What its `connect` came to.
- */
-async function isReady(browser, ready) {
-  assert.equal(ready?.version, RTVI, JSON.stringify(ready));
-  assert.equal(ready.about?.library, "waveport", JSON.stringify(ready));
-  assert.equal(await browser.does("window.stock.client.state"), "ready");
-  assert.equal(await browser.does("window.stock.client.connected"), true);
-  const [told] = await tellings(browser, "onBotReady");
-  assert.equal(told?.version, RTVI, JSON.stringify(told));
-}
-
-/**
- * The client was told the agent's greeting, as text that was spoken
- * and that no model wrote.
- *
- * @param {Chrome} browser
- */
-async function wasGreeted(browser) {
-  await browser.until(told("onBotStoppedSpeaking"), "the end of the greeting");
-  const outputs = await tellings(browser, "onBotOutput");
-  const shown = JSON.stringify(outputs);
-  assert.equal(outputs[0]?.text, GREETING, shown);
-  assert.equal(outputs[0]?.will_be_spoken, true, shown);
-  assert.equal(outputs.at(-1)?.spoken_status, "completed", shown);
-  assert.deepEqual(await tellings(browser, "onBotLlmText"), []);
-  const order = await names(browser);
-  const places = ["onBotTtsStarted", "onBotStartedSpeaking", "onBotTtsStopped", "onBotStoppedSpeaking"].map((name) =>
-    order.indexOf(name),
-  );
-  assert.deepEqual(places, places.toSorted((a, b) => a - b), JSON.stringify(order));
-  assert.ok(places[0] >= 0, JSON.stringify(order));
-}
-
-/**
- * The client was told the answer, from the model to the last word that
- * was heard, with the tool the agent called by its name alone, and
- * then that its bot left: it ended its call, and made no other.
- *
- * @param {Chrome} browser
- * @param {string} address Where the daemon is.
  * @param {number} offers How many offers it had made by then.
  */
-async function wasAnsweredAndLeft(browser, address, offers) {
-  await browser.until(told("onDisconnected"), "the end of the call");
-  const order = await names(browser);
-  const shown = JSON.stringify(order);
-  const outputs = await tellings(browser, "onBotOutput");
-  const answer = outputs.filter((output) => output.spoken_status === "new" && output.text !== GREETING);
-  assert.equal(answer.map((output) => output.text).join(""), ANSWER, JSON.stringify(outputs));
-  assert.equal((await tellings(browser, "onBotLlmText")).map((said) => said.text).join(""), ANSWER);
-  const heard = (await tellings(browser, "onBotTtsText")).map((said) => said.text).join("");
-  assert.ok(heard.endsWith(ANSWER), heard);
-  for (const [begins, ends] of [
-    ["onBotLlmStarted", "onBotLlmStopped"],
-    ["onBotTtsStarted", "onBotTtsStopped"],
-    ["onBotStartedSpeaking", "onBotStoppedSpeaking"],
-  ]) {
-    const count = (name) => order.filter((told) => told === name).length;
-    assert.ok(count(begins) > 0 && count(begins) === count(ends), `${begins}: ${shown}`);
-  }
-  // The tool that ends the call, by its name: nothing of what it was
-  // given or answered.
-  const [called] = await tellings(browser, "onLLMFunctionCallStarted");
-  assert.deepEqual(called, { function_name: "end_call" }, shown);
-  const [stopped] = await tellings(browser, "onLLMFunctionCallStopped");
-  assert.equal(stopped?.function_name, "end_call", shown);
-  assert.equal(stopped.cancelled, false);
-  assert.equal(stopped.result, undefined);
-  // Its bot left, and it left: in that order, and with nothing wrong.
-  assert.ok(order.indexOf("onBotDisconnected") >= 0, shown);
-  assert.ok(order.indexOf("onBotDisconnected") < order.lastIndexOf("onDisconnected"), shown);
-  for (const wrong of ["onError", "onMessageError", "onDeviceError", "onUnsupportedFeature"]) {
-    assert.deepEqual(await tellings(browser, wrong), [], wrong);
-  }
-  assert.equal(await browser.does("window.stock.client.state"), "disconnected");
-  // It does not take the end of its call for a network that failed
-  // and call again: it has let go of its call, and makes no other.
+async function calledNoMore(browser, offers) {
   await new Promise((resolve) => setTimeout(resolve, 2_500));
   const offered = (await asks(browser)).filter((one) => one.method === "POST" && one.path.includes("/api/offer"));
   assert.equal(offered.length, offers, JSON.stringify(offered));
-  await hasSessions(address, 0);
 }
 
 /**
  * A call that is spoken, at the address a client is given when it is
  * given one: the daemon has one agent, and nobody need say which.
  *
- * @param {Chrome} browser
+ * @param {Application} app
  * @param {string} address
  */
-async function spoken(browser, address) {
+async function spoken(app, address) {
+  const { browser } = app;
   await browser.does("window.stock.begin({ mic: true })");
   const offered = `window.stock.client.connect({
     webrtcRequestParams: { endpoint: ${JSON.stringify(`${address}/api/offer`)} },
   })`;
-  const ready = await comes(browser, offered, "a call");
-  await isReady(browser, ready);
-  await wasGreeted(browser);
+  const ready = await app.comes(offered, "a call");
+  await app.isReady(ready, "waveport");
+  await app.wasGreeted();
   await wasHeard(browser);
   // The recording asks, and what was recognised of it is told as it
   // is and as the older message has it.
-  await browser.until(told("onUserStoppedSpeaking"), "the end of the question");
-  await wasAnsweredAndLeft(browser, address, 1);
-  const inputs = (await tellings(browser, "onUserInput")).filter((input) => input.final === true);
+  await browser.until(app.told("onUserStoppedSpeaking"), "the end of the question");
+  await app.wasAnsweredAndLeft(address);
+  await calledNoMore(browser, 1);
+  const inputs = (await app.tellings("onUserInput")).filter((input) => input.final === true);
   assert.equal(inputs.at(-1)?.text, QUESTION, JSON.stringify(inputs));
   assert.equal(inputs.at(-1)?.input_type, "transcription");
-  const transcripts = (await tellings(browser, "onUserTranscript")).filter((transcript) => transcript.final === true);
+  const transcripts = (await app.tellings("onUserTranscript")).filter((transcript) => transcript.final === true);
   assert.equal(transcripts.at(-1)?.text, QUESTION, JSON.stringify(transcripts));
   // One offer, and where the browser was is said after it, as it
   // finds out: every one of those is taken.
@@ -403,18 +212,19 @@ async function spoken(browser, address) {
  * another call to the session it was on. It writes there, and is
  * answered.
  *
- * @param {Chrome} browser
+ * @param {Application} app
  * @param {string} address
  */
-async function started(browser, address) {
+async function started(app, address) {
+  const { browser } = app;
   await browser.does("window.stock.begin({ mic: false })");
   const begun = `window.stock.client.startBotAndConnect({
     endpoint: ${JSON.stringify(`${address}/start`)},
     requestData: { transport: "webrtc" },
   })`;
-  const ready = await comes(browser, begun, "a session that is started, and a call to it");
-  await isReady(browser, ready);
-  await wasGreeted(browser);
+  const ready = await app.comes(begun, "a session that is started, and a call to it");
+  await app.isReady(ready, "waveport");
+  await app.wasGreeted();
   const [session] = await hasSessions(address, 1);
   let asked = await asks(browser);
   const posted = asked.filter((one) => one.method === "POST");
@@ -427,7 +237,7 @@ async function started(browser, address) {
   // What the client does when its network has failed: it makes another
   // call in the place of the one it names.
   const first = await browser.does("window.stock.transport.pc_id");
-  const before = (await names(browser)).length;
+  const before = (await app.names()).length;
   await browser.does("void window.stock.transport.attemptReconnection(true)");
   await browser.until(
     `window.peers.length === 2 && window.peers[1].connectionState === "connected" && window.stock.transport.pc_id !== ${JSON.stringify(first)}`,
@@ -446,7 +256,7 @@ async function started(browser, address) {
   // (No turn was taken before it either, so this does not hold that a
   // turn is not told twice: the daemon's own tests do.)
   await new Promise((resolve) => setTimeout(resolve, 300));
-  const since = (await names(browser)).slice(before);
+  const since = (await app.names()).slice(before);
   assert.deepEqual(
     since.filter((name) => SAID_BY_AN_AGENT.includes(name)),
     [],
@@ -459,36 +269,15 @@ async function started(browser, address) {
   // of a microphone that is off: words in passing are told, and no
   // turn comes of them.)
   await browser.does(`window.stock.client.sendText(${JSON.stringify(WRITTEN)})`);
-  await wasAnsweredAndLeft(browser, address, 2);
-  const inputs = (await tellings(browser, "onUserInput")).filter((input) => input.final === true);
+  await app.wasAnsweredAndLeft(address);
+  await calledNoMore(browser, 2);
+  const inputs = (await app.tellings("onUserInput")).filter((input) => input.final === true);
   assert.equal(inputs.length, 1, JSON.stringify(inputs));
   assert.equal(inputs[0].text, WRITTEN);
   assert.equal(inputs[0].input_type, "chat");
   assert.equal(typeof inputs[0].msg_id, "string");
-  const transcripts = (await tellings(browser, "onUserTranscript")).filter((transcript) => transcript.final === true);
+  const transcripts = (await app.tellings("onUserTranscript")).filter((transcript) => transcript.final === true);
   assert.deepEqual(transcripts, []);
-}
-
-/**
- * What a session says of itself to whoever follows it, until `last`
- * is in it.
- *
- * @param {string} address
- * @param {string} session
- * @param {string} last
- */
-async function follows(address, session, last) {
-  const within = AbortSignal.timeout(10_000);
-  const answered = await fetch(`${address}/v1/sessions/${session}/events`, { signal: within });
-  assert.equal(answered.status, 200);
-  let said = "";
-  for await (const part of /** @type {any} */ (answered.body).pipeThrough(new TextDecoderStream())) {
-    said += part;
-    if (said.includes(last)) {
-      return said;
-    }
-  }
-  throw new Error(`the session never said ${last}: ${said}`);
 }
 
 /**
@@ -497,14 +286,13 @@ async function follows(address, session, last) {
  * asks, and is on that session. Keys that are pressed there are a turn
  * of keys, as a telephone's are.
  *
- * @param {Chrome} browser
+ * @param {Application} app
  * @param {string} address
  */
-async function pressed(browser, address) {
+async function pressed(app, address) {
+  const { browser } = app;
   const json = { "Content-Type": "application/json" };
-  const made = await fetch(`${address}/v1/sessions`, { method: "POST", headers: json, body: '{"agent":"desk"}' });
-  assert.equal(made.status, 201);
-  const { session: named, client_token: token } = await made.json();
+  const { session: named, token } = await makes(address);
   await browser.does("window.stock.begin({ mic: false })");
   const offered = `window.stock.client.connect({
     webrtcRequestParams: {
@@ -512,9 +300,9 @@ async function pressed(browser, address) {
       headers: new Headers({ Authorization: ${JSON.stringify(`Bearer ${token}`)} }),
     },
   })`;
-  const ready = await comes(browser, offered, "a call");
-  await isReady(browser, ready);
-  await wasGreeted(browser);
+  const ready = await app.comes(offered, "a call");
+  await app.isReady(ready, "waveport");
+  await app.wasGreeted();
   // It is on the session its token was made for, and no other was
   // made. The token was used up by its coming: it starts nothing more.
   const [session] = await hasSessions(address, 1);
@@ -530,9 +318,10 @@ async function pressed(browser, address) {
   // The hash ends what was keyed, and is no part of it.
   const said = await followed;
   assert.match(said, /"kind":"keys_committed"[^\n]*"keys":"12"/);
-  await wasAnsweredAndLeft(browser, address, 1);
+  await app.wasAnsweredAndLeft(address);
+  await calledNoMore(browser, 1);
   // Keys are not words: nothing is told of them as of something said.
-  const inputs = (await tellings(browser, "onUserInput")).filter((input) => input.final === true);
+  const inputs = (await app.tellings("onUserInput")).filter((input) => input.final === true);
   assert.deepEqual(inputs, []);
 }
 
@@ -540,23 +329,24 @@ async function pressed(browser, address) {
  * A client that has its bot leave is told that it left, and makes no
  * other call.
  *
- * @param {Chrome} browser
+ * @param {Application} app
  * @param {string} address
  */
-async function dismissed(browser, address) {
+async function dismissed(app, address) {
+  const { browser } = app;
   await browser.does("window.stock.begin({ mic: false })");
   const offered = `window.stock.client.connect({
     webrtcRequestParams: { endpoint: ${JSON.stringify(`${address}/api/offer?agent=desk`)} },
   })`;
-  const ready = await comes(browser, offered, "a call");
-  await isReady(browser, ready);
-  await wasGreeted(browser);
+  const ready = await app.comes(offered, "a call");
+  await app.isReady(ready, "waveport");
+  await app.wasGreeted();
   await hasSessions(address, 1);
   await browser.does("window.stock.client.disconnectBot()");
-  await browser.until(told("onDisconnected"), "the end of the call");
-  const order = await names(browser);
+  await browser.until(app.told("onDisconnected"), "the end of the call");
+  const order = await app.names();
   assert.ok(order.indexOf("onBotDisconnected") >= 0, JSON.stringify(order));
-  assert.deepEqual(await tellings(browser, "onError"), []);
+  assert.deepEqual(await app.tellings("onError"), []);
   await hasSessions(address, 0);
   await new Promise((resolve) => setTimeout(resolve, 2_500));
   const posted = (await asks(browser)).filter((one) => one.method === "POST");
@@ -590,7 +380,7 @@ async function main() {
   /** @type {Chrome | undefined} */
   let browser;
   /** @type {{ address: string, close: () => Promise<void> } | undefined} */
-  let page;
+  let at;
   /** What the page asked of anybody but this machine. @type {string[]} */
   const elsewhere = [];
   const late = setTimeout(() => {
@@ -598,11 +388,12 @@ async function main() {
     process.exit(1);
   }, ALL_WITHIN);
   try {
-    page = await served();
+    const pages = await page();
+    at = pages;
     const question = join(folder, "question.wav");
     // The daemon is told of the page's address: a page from anywhere
     // else may ask it nothing.
-    const more = `allowed_origins = ["${page.address}"]\n${calledAt("127.0.0.1")}`;
+    const more = `allowed_origins = ["${pages.address}"]\n${calledAt("127.0.0.1")}`;
     const { address, ...begun } = await daemon(asked.daemon, question, more);
     served_by = begun;
     // No name leads anywhere: what the page asks is asked of this
@@ -611,7 +402,8 @@ async function main() {
       "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
     ]);
     browser = chrome;
-    chrome.shows = SHOWN;
+    const app = new Application(chrome, "window.stock");
+    chrome.shows = app.shown;
     await chrome.open(KEEPS_WHAT_IS_ASKED);
     chrome.on("Network.requestWillBeSent", ({ request }) => {
       const to = new URL(request.url);
@@ -622,10 +414,10 @@ async function main() {
     await chrome.ask("Network.enable");
     /** @type {[string, () => Promise<void>][]} */
     const steps = [
-      ["a call that is spoken", () => spoken(chrome, address)],
-      ["a session that is started, comes back on another call and is written to", () => started(chrome, address)],
-      ["a client token, and keys that are pressed", () => pressed(chrome, address)],
-      ["a bot that is told to leave", () => dismissed(chrome, address)],
+      ["a call that is spoken", () => spoken(app, address)],
+      ["a session that is started, comes back on another call and is written to", () => started(app, address)],
+      ["a client token, and keys that are pressed", () => pressed(app, address)],
+      ["a bot that is told to leave", () => dismissed(app, address)],
     ];
     for (const [name, step] of steps) {
       if (asked.only !== undefined && !name.includes(asked.only)) {
@@ -633,7 +425,7 @@ async function main() {
       }
       // Every step is a page of its own, as an application that is
       // opened again is.
-      await chrome.goes(`${page.address}/`);
+      await chrome.goes(`${pages.address}/`);
       assert.equal(await chrome.does("window.stock.speaks"), RTVI);
       const began = Date.now();
       await step();
@@ -657,7 +449,7 @@ async function main() {
     }
     await browser?.close();
     served_by?.child.kill("SIGTERM");
-    await page?.close();
+    await at?.close();
     for (let tries = 0; tries < 10 && existsSync(folder); tries += 1) {
       await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 200));

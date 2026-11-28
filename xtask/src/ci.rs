@@ -260,17 +260,23 @@ const GATES: &[Gate] = &[
         tool: Some(Tool::Node),
         // The JavaScript client: its types, its tests, and a browser on
         // the page a daemon serves. The daemon is the real one, so the
-        // models that listen are fetched for it. Then the same daemon
-        // with the stock client of Pipecat's on a page.
+        // models that listen are fetched for it. The transport for the
+        // client of Pipecat's is held the same way. Then the same
+        // daemon with the stock client of Pipecat's on a page, as it
+        // comes and with that transport.
         run: |env| {
             Ok(within(env, js::DIR, js::INSTALL)?
                 && within(env, js::DIR, js::CHECK)?
                 && within(env, js::DIR, js::TEST)?
+                && within(env, js::TRANSPORT_DIR, js::INSTALL)?
+                && within(env, js::TRANSPORT_DIR, js::CHECK)?
+                && within(env, js::TRANSPORT_DIR, js::TEST)?
                 && shell(env, js::STAND_IN)?
                 && assets::run(&[])?
                 && within(env, js::DIR, js::BROWSER)?
                 && within(env, js::STOCK_DIR, js::INSTALL)?
-                && within(env, js::STOCK_DIR, js::STOCK)?)
+                && within(env, js::STOCK_DIR, js::STOCK)?
+                && within(env, js::TRANSPORT_DIR, js::BROWSER)?)
         },
     },
 ];
@@ -513,6 +519,9 @@ mod tests {
                 // And the stock client of Pipecat's, in its own.
                 js::STOCK,
                 &format!("working-directory: {}", js::STOCK_DIR),
+                // And the transport for that client, in its own, with
+                // the commands of the JavaScript client.
+                &format!("working-directory: {}", js::TRANSPORT_DIR),
                 // Settings the local runner applies to its child processes.
                 "CARGO_BUILD_WARNINGS: deny",
                 "RUSTDOCFLAGS: -D warnings",
@@ -547,6 +556,13 @@ mod tests {
                 js::STOCK_NEWEST,
                 js::STOCK,
                 &format!("working-directory: {}", js::STOCK_DIR),
+                // And the transport for it, with that client at its
+                // newest.
+                js::TRANSPORT_NEWEST,
+                js::CHECK,
+                js::TEST,
+                js::BROWSER,
+                &format!("working-directory: {}", js::TRANSPORT_DIR),
             ],
         );
     }

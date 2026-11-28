@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `POST /v1/webrtc`, an offer (`application/sdp`) | 201 and the answer, with where the call is (`Location`), the name of its checks (`ETag`) and a `Link` for each server the far end is told of |
 //! | `PATCH /v1/webrtc/{call}`, a fragment (`application/trickle-ice-sdpfrag`) with `If-Match` | 204 where the fragment says where the far end is; 200 and a fragment, with another `ETag`, where its checks begin anew |
-//! | `DELETE /v1/webrtc/{call}` | 200: the far end hung up |
+//! | `DELETE /v1/webrtc/{call}` | 200: the far end hung up, here or on the call itself a moment ago |
 //!
 //! Who asks says a token, as `Authorization: Bearer`: the client token
 //! of a session, or the token its client came back with. The offer is
@@ -25,7 +25,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -229,6 +229,41 @@ pub(crate) struct Held {
     again: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// How many calls that are over are known to have been.
+const OVER: usize = 256;
+
+/// The calls that were let go of last, and the hash of the token the
+/// offer of each was made with.
+///
+/// A far end that ends its call says goodbye on it and hangs up where
+/// it made its offer as well, since a goodbye on a call can be lost
+/// with the call. Whichever arrives second finds no call. Where that
+/// is the hanging up, it is answered that it is done, which it is: to
+/// answer that there is no such call would be to call a fault what the
+/// far end does right, and a browser shows its user every request that
+/// is answered so.
+#[derive(Default)]
+struct Over(Mutex<VecDeque<(String, [u8; 32])>>);
+
+impl Over {
+    /// The call `call`, whose offer was made by `by`, is over.
+    fn is(&self, call: &str, by: [u8; 32]) {
+        let mut over = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if over.len() >= OVER {
+            over.pop_front();
+        }
+        over.push_back((call.to_owned(), by));
+    }
+
+    /// Whether `call` was a call of whoever says the token whose hash
+    /// is `by`.
+    fn was(&self, call: &str, by: &[u8; 32]) -> bool {
+        let over = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        over.iter()
+            .any(|(name, theirs)| name == call && same(theirs, by))
+    }
+}
+
 /// What answers calls over WebRTC.
 pub(crate) struct Webrtc {
     endpoint: Endpoint,
@@ -236,6 +271,7 @@ pub(crate) struct Webrtc {
     setting_up: usize,
     there_within: Duration,
     calls: Mutex<HashMap<String, Held>>,
+    over: Over,
     /// What the clients of Pipecat's are known by.
     pub(crate) pipecat: pipecat::Known,
     /// Whether what carries datagrams to their calls is gone.
@@ -353,6 +389,7 @@ impl Webrtc {
             setting_up: config.setting_up,
             there_within: Duration::from_millis(u64::from(config.there_within_ms)),
             calls: Mutex::default(),
+            over: Over::default(),
             pipecat: pipecat::Known::default(),
             deaf,
             pump,
@@ -390,7 +427,9 @@ impl Webrtc {
     /// Lets go of the call `call`, whoever made its offer. Returns it
     /// if it was held.
     pub(crate) fn forget(&self, call: &str) -> Option<Held> {
-        self.calls().remove(call)
+        let held = self.calls().remove(call)?;
+        self.over.is(call, held.by);
+        Some(held)
     }
 
     /// What a far end of `session` is told of the servers, where it is
@@ -493,7 +532,7 @@ struct Forgets {
 impl Drop for Forgets {
     fn drop(&mut self) {
         if let Some(webrtc) = &self.daemon.webrtc {
-            webrtc.calls().remove(&self.call);
+            webrtc.forget(&self.call);
         }
     }
 }
@@ -805,14 +844,17 @@ pub(crate) async fn ends(
 ) -> Result<Response, Refused> {
     let webrtc = answering(&daemon)?;
     let by = says(&headers)?;
-    let signals = {
-        let mut calls = webrtc.calls();
-        let theirs = calls.get(&call).is_some_and(|held| same(&held.by, &by));
-        theirs.then(|| calls.remove(&call)).flatten()
+    let theirs = webrtc
+        .calls()
+        .get(&call)
+        .is_some_and(|held| same(&held.by, &by));
+    match theirs.then(|| webrtc.forget(&call)).flatten() {
+        Some(held) => held.signals.end().await,
+        // The call is over already, and whoever asks is who had it:
+        // they hung up twice, as they are to.
+        None if webrtc.over.was(&call, &by) => {}
+        None => return Err(no_call().into()),
     }
-    .map(|held| held.signals)
-    .ok_or_else(no_call)?;
-    signals.end().await;
     Ok(StatusCode::OK.into_response())
 }
 
@@ -823,7 +865,7 @@ mod tests {
 
     use waveport_ports::journal::SessionId;
 
-    use super::{Server, holds, quoted, tag};
+    use super::{OVER, Over, Server, holds, quoted, tag};
     use crate::config::IceServer;
 
     fn server(urls: &[&str]) -> IceServer {
@@ -981,5 +1023,27 @@ mod tests {
         assert!(!holds("W/\"1\"", 1));
         assert!(!holds("1", 1));
         assert!(!holds("", 1));
+    }
+
+    #[test]
+    fn a_call_that_is_over_is_known_to_whoever_had_it_for_a_while() {
+        let over = Over::default();
+        let (theirs, others) = ([7_u8; 32], [8_u8; 32]);
+        assert!(!over.was("a", &theirs));
+        over.is("a", theirs);
+        assert!(over.was("a", &theirs));
+        // Not to somebody else, and no other call is.
+        assert!(!over.was("a", &others));
+        assert!(!over.was("b", &theirs));
+        // As many as are kept come after it, and it is known no more:
+        // what is kept of calls that are over does not grow with them.
+        for call in 1..OVER {
+            over.is(&call.to_string(), others);
+        }
+        assert!(over.was("a", &theirs));
+        over.is("last", others);
+        assert!(!over.was("a", &theirs));
+        assert!(over.was("1", &others) && over.was("last", &others));
+        assert_eq!(over.0.lock().unwrap().len(), OVER);
     }
 }

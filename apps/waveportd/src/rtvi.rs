@@ -134,7 +134,10 @@ fn split(text: &str, chars: usize) -> (&str, &str) {
 
 /// A stretch of a response: text that went out to be spoken as one.
 struct Segment {
-    id: u64,
+    /// What the client knows it by. None for a stretch of nothing but
+    /// space: the client is shown none, and it is counted where it is,
+    /// since what is heard of a response has it.
+    id: Option<u64>,
     text: String,
     /// How long it is, in characters.
     chars: usize,
@@ -162,6 +165,9 @@ impl Response {
                 self.heard.saturating_sub(before).min(segment.chars)
             };
             before = before.saturating_add(segment.chars);
+            let Some(id) = segment.id else {
+                continue;
+            };
             if heard <= segment.told {
                 continue;
             }
@@ -176,7 +182,7 @@ impl Response {
                 accumulated_text: accumulated.to_owned(),
                 remaining_text: remaining.to_owned(),
             };
-            let output = BotOutput::of(segment.id, new.to_owned(), true, status, Some(progress));
+            let output = BotOutput::of(id, new.to_owned(), true, status, Some(progress));
             out.say(Says::BotOutput(output));
             segment.told = heard;
         }
@@ -444,8 +450,11 @@ impl Gateway {
 
     /// Text of the response `generation` went out to be spoken.
     fn released(&mut self, generation: u32, text: &str, out: &mut Out) {
-        // What has no words is nothing to show.
+        // What has no words is nothing to show. It is part of the
+        // response all the same: what is heard of the response is
+        // counted from its beginning, through this.
         if text.trim().is_empty() {
+            self.stretch(generation, None, text);
             return;
         }
         let id = self.segments;
@@ -465,11 +474,17 @@ impl Gateway {
         // It went to the synthesiser, which has begun on the response
         // with it.
         self.synthesised(out);
+        self.stretch(generation, Some(id), &text);
+    }
+
+    /// The response `generation` is longer by the stretch `text`, which
+    /// the client knows by `id`, if it was shown it.
+    fn stretch(&mut self, generation: u32, id: Option<u64>, text: &str) {
         let response = self.responses.entry(generation).or_default();
         response.segments.push(Segment {
             id,
             chars: text.chars().count(),
-            text,
+            text: text.to_owned(),
             told: 0,
         });
         while self.responses.len() > RESPONSES {
@@ -487,7 +502,10 @@ impl Gateway {
                 let text = rest.to_owned();
                 out.say(Says::BotTtsText { text });
             }
-            response.heard = response.heard.max(text.chars().count());
+            // Its end says how far it was heard, whatever was counted
+            // on the way: a stretch that went out after the count had
+            // run ahead is not heard for that.
+            response.heard = text.chars().count();
             response.tell(out, !truncated);
         }
         // What was begun before it is heard no more.
@@ -717,6 +735,8 @@ impl Dialect for Gateway {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
@@ -735,6 +755,17 @@ mod tests {
 
     const THEN: &str = "2026-11-20T10:00:01.250Z";
 
+    thread_local! {
+        /// When it is in a story that says when it is.
+        static TOLD_AT: core::cell::Cell<Option<SystemTime>> = const { core::cell::Cell::new(None) };
+    }
+
+    /// When it is in the story being told: when the story says, or
+    /// else `then`.
+    fn told_at() -> SystemTime {
+        TOLD_AT.with(core::cell::Cell::get).unwrap_or_else(then)
+    }
+
     fn gateway() -> Gateway {
         Gateway::at(then)
     }
@@ -745,6 +776,11 @@ mod tests {
             .iter()
             .map(|text| serde_json::from_str(text).unwrap())
             .collect()
+    }
+
+    /// The same, as one value.
+    fn read_all(written: &[String]) -> Value {
+        Value::Array(read(written))
     }
 
     /// What kind each message is that was written.
@@ -1689,6 +1725,96 @@ mod tests {
         }
         assert!(gateway.hearing.len() <= super::SPEAKERS);
         assert!(gateway.hearing.contains_key(&99));
+    }
+
+    /// The first of `text`, for a failure that is to be read.
+    fn shortened(text: &str) -> String {
+        let mut short: String = text.chars().take(400).collect();
+        if short.len() < text.len() {
+            short.push('…');
+        }
+        short
+    }
+
+    /// The stories of `tests/fixtures/gateway/stories.jsonl`: what a
+    /// session tells and a client says, a line each, and under `says`
+    /// and `means` what this gateway makes of it. The mapping that
+    /// `sdks/pipecat-transport` does in a browser is held to the same
+    /// file, so the two say the same of the same call.
+    ///
+    /// A line is `{"story": …}`, which begins a call (at the time of
+    /// day its `at` says, in milliseconds since 1970, or else at
+    /// `then`), `{"told": …}`
+    /// with a message of client protocol v1, or `{"heard": …}` with
+    /// what a client wrote: text as it is, and anything else as its
+    /// JSON. Where what the gateway says is meant to change,
+    /// `WAVEPORT_BLESS=1 cargo nextest run -p waveportd stories` writes
+    /// the file anew, and its diff is what is reviewed.
+    #[test]
+    fn the_stories_of_a_call_are_told_as_they_were() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gateway/stories.jsonl");
+        let kept = fs::read_to_string(&path).unwrap();
+        let mut gateway = gateway();
+        let mut story = String::new();
+        let mut told = Vec::new();
+        for (at, line) in kept.lines().enumerate() {
+            let step: Value =
+                serde_json::from_str(line).unwrap_or_else(|_| panic!("line {} is no JSON", at + 1));
+            let step = if let Some(title) = step.get("story") {
+                let when = step.get("at").map(|when| {
+                    let millis = when.as_u64().unwrap_or_else(|| {
+                        panic!("line {} says when it is in no milliseconds", at + 1)
+                    });
+                    UNIX_EPOCH + Duration::from_millis(millis)
+                });
+                TOLD_AT.with(|told| told.set(when));
+                gateway = Gateway::at(told_at);
+                title.as_str().unwrap().clone_into(&mut story);
+                let mut begun = json!({ "story": title });
+                if let Some(at) = step.get("at") {
+                    begun["at"] = at.clone();
+                }
+                begun
+            } else if let Some(message) = step.get("told") {
+                let read: FromServer = serde_json::from_value(message.clone())
+                    .unwrap_or_else(|_| panic!("line {} tells what v1 does not say", at + 1));
+                json!({ "told": message, "says": read_all(&gateway.told(&read)) })
+            } else if let Some(said) = step.get("heard") {
+                let written = said
+                    .as_str()
+                    .map_or_else(|| said.to_string(), str::to_owned);
+                let Meant { means, answers } = gateway.heard(&written);
+                let means = means.map(|means| serde_json::to_value(means).unwrap());
+                json!({ "heard": said, "means": means, "says": read_all(&answers) })
+            } else {
+                panic!("line {} is no step of a story", at + 1)
+            };
+            told.push((story.clone(), step.to_string()));
+        }
+        if std::env::var_os("WAVEPORT_BLESS").is_some() {
+            let mut all = String::new();
+            for (_, line) in &told {
+                all.push_str(line);
+                all.push('\n');
+            }
+            fs::write(&path, all).unwrap();
+            return;
+        }
+        assert_eq!(kept.lines().count(), told.len());
+        for (at, (was, (story, is))) in kept.lines().zip(&told).enumerate() {
+            assert!(
+                was == is,
+                "line {} of the stories, in \"{story}\", is not what the gateway says now.\n\
+                 It was:\n{}\nIt is:\n{}\n\
+                 If that is meant, write the file anew with WAVEPORT_BLESS=1 and review its diff: \
+                 the mapping in sdks/pipecat-transport is held to the same file.",
+                at + 1,
+                shortened(was),
+                shortened(is),
+            );
+        }
+        assert!(kept.ends_with('\n'));
     }
 
     #[test]

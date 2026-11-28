@@ -142,6 +142,10 @@ jobs:
   # on from them. "Newest" is the newest that is a week old, as with
   # everything that is installed here (`sdks/pipecat-stock/.npmrc`). The
   # run prints the versions it had.
+  #
+  # The transport of this repository for that client is held to the
+  # newest client too, by its types, its tests and a browser: what a
+  # transport has to be is the client's to say, and it can say otherwise.
   pipecat:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -167,6 +171,16 @@ jobs:
       - run: cargo xtask fetch-assets
       - run: node test/run.js --daemon ../../target/debug/examples/stand_in
         working-directory: sdks/pipecat-stock
+      - run: npm ci
+        working-directory: sdks/pipecat-transport
+      - run: npm install --no-save --no-package-lock @pipecat-ai/client-js@latest
+        working-directory: sdks/pipecat-transport
+      - run: npm run check
+        working-directory: sdks/pipecat-transport
+      - run: npm test
+        working-directory: sdks/pipecat-transport
+      - run: node test/browser/run.js --daemon ../../target/debug/examples/stand_in
+        working-directory: sdks/pipecat-transport
 
   # How much of a thread a session takes: fifty calls on one shard of the
   # runtime, in real time. A share of a thread says as much about the

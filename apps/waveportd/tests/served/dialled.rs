@@ -715,8 +715,12 @@ async fn a_client_that_hangs_up_where_it_made_its_offer_has_left() {
         "{heard:?}"
     );
     assert!(is_let_go_of(&daemon, &name).await, "{}", daemon.errors());
-    // There is no such call any more.
-    let gone = asks(&daemon, &token, "DELETE", &at, &[], None).await;
+    // There is no such call any more. Whoever had it may say again
+    // that it is to be gone, and is answered that it is: nobody else
+    // is told that there was one, and nothing else is taken for it.
+    let again = asks(&daemon, &token, "DELETE", &at, &[], None).await;
+    assert_eq!((again.status, again.body.as_str()), (200, ""), "{again:?}");
+    let gone = asks(&daemon, &others, "DELETE", &at, &[], None).await;
     assert_eq!((gone.status, gone.code().as_str()), (404, "no_session"));
     let kind = ("Content-Type", "application/trickle-ice-sdpfrag");
     let here = fragment::of(&offered.offer).unwrap();
@@ -751,6 +755,36 @@ async fn a_client_that_hangs_up_where_it_made_its_offer_has_left() {
         .await
         .json();
     assert_eq!(info["state"], "waiting", "{info}");
+}
+
+#[tokio::test]
+async fn a_client_that_said_goodbye_on_its_call_may_hang_up_where_it_offered_it() {
+    let providers = Providers::of_one_call().await;
+    let daemon = daemon(&providers, CALLED).await;
+    let (name, token) = daemon.session().await;
+    let (_, others) = daemon.session().await;
+    let (dialer, offered) = calls(&daemon, &token, false).await;
+    let at = offered.at().to_owned();
+
+    // A goodbye on a call can be lost with the call, so a client says
+    // it where it made its offer as well. The one on the call came
+    // first, and the session is over by it.
+    dialer.bye().await;
+    assert!(is_let_go_of(&daemon, &name).await, "{}", daemon.errors());
+    // The second finds no call, and is no fault of the client's: it is
+    // answered as the first would have been.
+    let ended = asks(&daemon, &token, "DELETE", &at, &[], None).await;
+    assert_eq!((ended.status, ended.body.as_str()), (200, ""), "{ended:?}");
+    // Whoever else asks is told what they are told of a call that never
+    // was, and so is whoever asks about a call that never was.
+    let gone = asks(&daemon, &others, "DELETE", &at, &[], None).await;
+    assert_eq!((gone.status, gone.code().as_str()), (404, "no_session"));
+    let never = format!("/v1/webrtc/{}", "0".repeat(32));
+    let gone = asks(&daemon, &token, "DELETE", &never, &[], None).await;
+    assert_eq!((gone.status, gone.code().as_str()), (404, "no_session"));
+    // And the call is gone for everything else that is asked of one.
+    let there = asks(&daemon, &token, "GET", &at, &[], None).await;
+    assert_ne!(there.status, 204, "{there:?}");
 }
 
 #[tokio::test]
