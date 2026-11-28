@@ -384,6 +384,33 @@ async fn a_file_that_is_not_a_journal_is_not_opened() {
     );
 }
 
+#[tokio::test]
+async fn a_file_whose_two_commits_are_both_damaged_is_not_opened_as_an_empty_journal() {
+    let path = scratch("both-commits-damaged");
+    let session = SessionId(0xDA);
+    {
+        let journal = open(&path);
+        let first = soon(journal.acquire(session)).await.unwrap();
+        let stored = soon(journal.append(session, first.lease, batch(1, 3))).await;
+        assert_eq!(stored, Ok(Seq(3)));
+    }
+    // The file begins with a header of 64 bytes and two slots of 128
+    // bytes, each the place of a commit and each ending in its own
+    // checksum (redb's `docs/design.md`). The header is made to say
+    // what a crash leaves it saying, that the file is to be repaired
+    // when it is opened, and a byte of each checksum is changed, so the
+    // file can vouch for neither commit. A journal that took it for an
+    // empty one would have lost the session without a word.
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.get_mut(9).unwrap() |= 0b10;
+    for slot in [64, 192] {
+        *bytes.get_mut(slot + 127).unwrap() ^= 0xFF;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let refused = LocalJournal::open(&path, Config::default()).unwrap_err();
+    assert!(matches!(refused, OpenError::Corrupt(_)), "{refused}");
+}
+
 /// What a probe saw of every commit: how many requests it was made of,
 /// the records in it, and how many states.
 type Commits = Arc<Mutex<Vec<(usize, Vec<Bytes>, usize)>>>;
