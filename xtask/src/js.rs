@@ -16,6 +16,14 @@
 //! for a page, and what those bring is listed here by name: a name
 //! that is not listed is something the client took on since, and is
 //! looked at before it is installed.
+//!
+//! And one is a client of ours that does not stand alone
+//! (`sdks/pipecat-transport`): a transport for the client of Pipecat's.
+//! It runs on the client of this repository, which it takes from where
+//! that is in it and from nowhere else, and beside the client it is a
+//! transport of, which whoever uses it has: from the version it is
+//! checked with on. It is installed with that version, and with what
+//! bundles both for the page of its test.
 
 /// Where the client is, from the root of the repository.
 pub(crate) const DIR: &str = "sdks/js";
@@ -43,6 +51,17 @@ pub(crate) const STOCK: &str = "node test/run.js --daemon ../../target/debug/exa
 pub(crate) const STOCK_NEWEST: &str = "npm install --no-save --no-package-lock \
      @pipecat-ai/client-js@latest @pipecat-ai/small-webrtc-transport@latest";
 
+/// Where the transport for the client of Pipecat's is. It is installed,
+/// checked and tested as the client of this repository is, and its
+/// browser is run as that one's.
+pub(crate) const TRANSPORT_DIR: &str = "sdks/pipecat-transport";
+/// The newest of the client it is a transport of, as [`STOCK_NEWEST`]
+/// is of the stock client: for the run of every night that says when
+/// what a transport has to be has moved.
+#[cfg(test)]
+pub(crate) const TRANSPORT_NEWEST: &str =
+    "npm install --no-save --no-package-lock @pipecat-ai/client-js@latest";
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -64,16 +83,31 @@ mod tests {
     /// The package that is a test of the daemon and no client of ours.
     const STOCK: &str = "pipecat-stock";
 
+    /// The client of Pipecat's.
+    const PIPECAT: &str = "@pipecat-ai/client-js";
+
     /// What it is installed with: the stock client of Pipecat's, its
     /// transport, and what bundles them for a page.
-    const STOCK_TOOLS: [&str; 3] = [
-        "@pipecat-ai/client-js",
-        "@pipecat-ai/small-webrtc-transport",
-        "esbuild",
+    const STOCK_TOOLS: [&str; 3] = [PIPECAT, "@pipecat-ai/small-webrtc-transport", "esbuild"];
+
+    /// What the client of Pipecat's brings with it, by name.
+    const CLIENT_BRINGS: [&str; 12] = [
+        "@types/events",
+        "bowser",
+        "clone-deep",
+        "events",
+        "is-plain-object",
+        "isobject",
+        "kind-of",
+        "rxjs",
+        "shallow-clone",
+        "tslib",
+        "typed-emitter",
+        "uuid",
     ];
 
-    /// What those bring with them, by name.
-    const STOCK_BRINGS: [&str; 22] = [
+    /// And what its own transport brings.
+    const ITS_TRANSPORT_BRINGS: [&str; 10] = [
         "@babel/runtime",
         "@daily-co/daily-js",
         "@sentry-internal/browser-utils",
@@ -82,25 +116,54 @@ mod tests {
         "@sentry-internal/replay-canvas",
         "@sentry/browser",
         "@sentry/core",
-        "@types/events",
-        "bowser",
-        "clone-deep",
         "dequal",
-        "events",
-        "is-plain-object",
-        "isobject",
-        "kind-of",
         "lodash",
-        "rxjs",
-        "shallow-clone",
-        "tslib",
-        "typed-emitter",
-        "uuid",
     ];
 
     /// Those, and the bundler as it is built for each kind of machine.
     fn is_brought_by_the_stock_client(name: &str) -> bool {
-        STOCK_TOOLS.contains(&name) || STOCK_BRINGS.contains(&name) || name.starts_with("@esbuild/")
+        STOCK_TOOLS.contains(&name)
+            || CLIENT_BRINGS.contains(&name)
+            || ITS_TRANSPORT_BRINGS.contains(&name)
+            || name.starts_with("@esbuild/")
+    }
+
+    /// The package that is a transport for the client of Pipecat's.
+    const TRANSPORT: &str = "pipecat-transport";
+
+    /// What it is installed with: what a package of ours is checked
+    /// with, the client it is a transport of, and what bundles both for
+    /// the page of its test.
+    const TRANSPORT_TOOLS: [&str; 4] = ["typescript", "@types/node", PIPECAT, "esbuild"];
+
+    /// What those bring: nothing of the transport Pipecat's client
+    /// comes with, which this one is in place of.
+    fn is_brought_for_the_transport(name: &str) -> bool {
+        is_brought(name)
+            || TRANSPORT_TOOLS.contains(&name)
+            || CLIENT_BRINGS.contains(&name)
+            || name.starts_with("@esbuild/")
+    }
+
+    /// The client of this repository, which the transport runs on, and
+    /// where it is taken from: its folder here, and no registry.
+    const OURS: (&str, &str) = ("@waveport/client", "file:../js");
+
+    /// Where a lock file has the client of this repository, and as what:
+    /// the folder, and a link to it.
+    const OURS_LOCKED: [&str; 2] = ["../js", "node_modules/@waveport/client"];
+
+    /// What a package has of a kind of dependency: each name, and what
+    /// is asked for of it.
+    fn asked_for(package: &Value, kind: &str) -> Vec<(String, String)> {
+        let held = package.get(kind).and_then(Value::as_object);
+        let one = |(name, version): (&String, &Value)| {
+            (
+                name.clone(),
+                version.as_str().unwrap_or_default().to_owned(),
+            )
+        };
+        held.into_iter().flatten().map(one).collect()
     }
 
     /// Every `package.json` under `dir` that is not something installed.
@@ -170,7 +233,13 @@ mod tests {
             let at = path.display();
             let package = json(&path);
             assert_eq!(package["license"], "Apache-2.0", "{at}");
-            // Nothing is needed to run it.
+            let folder = path.parent().unwrap();
+            let named = |name: &str| folder.file_name().is_some_and(|folder| folder == name);
+            let (stock, transport) = (named(STOCK), named(TRANSPORT));
+            // Nothing is needed to run it. The transport alone runs on
+            // something: the client of this repository, from where it
+            // is here, and beside the client of Pipecat's, from the
+            // version it is checked with on.
             for kind in [
                 "dependencies",
                 "peerDependencies",
@@ -178,16 +247,24 @@ mod tests {
                 "bundleDependencies",
                 "bundledDependencies",
             ] {
-                let none = package
-                    .get(kind)
-                    .is_none_or(|held| held.as_object().is_some_and(serde_json::Map::is_empty));
-                assert!(none, "{at} has {kind}");
+                let checked_with = package["devDependencies"][PIPECAT].as_str();
+                let allowed = match (transport, kind) {
+                    (true, "dependencies") => vec![(OURS.0.to_owned(), OURS.1.to_owned())],
+                    (true, "peerDependencies") => {
+                        vec![(
+                            PIPECAT.to_owned(),
+                            format!("^{}", checked_with.unwrap_or_default()),
+                        )]
+                    }
+                    _ => Vec::new(),
+                };
+                assert_eq!(asked_for(&package, kind), allowed, "{at} has {kind}");
             }
             // What it is checked with is listed here, and is one version.
-            let folder = path.parent().unwrap();
-            let stock = folder.file_name().is_some_and(|name| name == STOCK);
             let (listed, brought): (&[&str], fn(&str) -> bool) = if stock {
                 (&STOCK_TOOLS, is_brought_by_the_stock_client)
+            } else if transport {
+                (&TRANSPORT_TOOLS, is_brought_for_the_transport)
             } else {
                 (&TOOLS, is_brought)
             };
@@ -219,7 +296,22 @@ mod tests {
                 locked.len() > 1 || tools.is_none_or(serde_json::Map::is_empty),
                 "{at}"
             );
-            for (place, held) in locked.iter().filter(|(place, _)| !place.is_empty()) {
+            // The client of this repository is where it is, and is not
+            // fetched: the folder, which is installed with nothing to
+            // run on, and a link to it.
+            let ours = |place: &str| transport && OURS_LOCKED.contains(&place);
+            if transport {
+                let [folder, link] = OURS_LOCKED.map(|place| &locked[place]);
+                assert_eq!(folder["name"], OURS.0, "{at}");
+                assert!(folder.get("dependencies").is_none(), "{at}");
+                assert!(folder.get("resolved").is_none(), "{at}");
+                let linked = serde_json::json!({ "resolved": "../js", "link": true });
+                assert_eq!(*link, linked, "{at}");
+            }
+            for (place, held) in locked
+                .iter()
+                .filter(|(place, _)| !place.is_empty() && !ours(place))
+            {
                 let name = place.rsplit("node_modules/").next().unwrap_or_default();
                 assert!(brought(name), "{at} locks {name}");
                 assert!(held["dev"] == true, "{at} locks {name} to run with");

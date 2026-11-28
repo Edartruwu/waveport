@@ -19,6 +19,8 @@ npm ci
 node test/run.js --daemon ../../target/debug/examples/stand_in
 ```
 
+What a call is held to (ready, greeted, answered and left) is shared with the test of the transport of ours for the same client, [`sdks/pipecat-transport`](../pipecat-transport/README.md), in `sdks/js/test/support/pipecat.js`: an application is to be told the same whichever of the two it calls with.
+
 `cargo xtask ci --only js` runs it after the tests of the client of ours. `--notes` prints what the page wrote to its console, and `--only <words>` runs the steps whose names have the words in them.
 
 ## What is the client's and what is not

@@ -489,6 +489,40 @@ impl WsSeen {
     }
 }
 
+/// What a connection says first, and what it says to what: a script that
+/// is read as answers ([`WsServer::answering`]).
+#[derive(Clone, Debug, Default)]
+struct Answers {
+    first: Vec<WsStep>,
+    to: Vec<(String, Vec<WsStep>)>,
+}
+
+impl Answers {
+    /// Each [`WsStep::Hear`] of `script` is what an answer is to, and the
+    /// steps up to the next are the answer. What comes before the first
+    /// is said when a connection opens.
+    fn of(script: Vec<WsStep>) -> Self {
+        let mut answers = Self::default();
+        for step in script {
+            match (step, answers.to.last_mut()) {
+                (WsStep::Hear(wanted), _) => answers.to.push((wanted, Vec::new())),
+                (step, Some((_, says))) => says.push(step),
+                (step, None) => answers.first.push(step),
+            }
+        }
+        answers
+    }
+}
+
+/// What the connections of a server go by.
+#[derive(Clone, Debug)]
+enum Follows {
+    /// The first connection the first script, and so on.
+    Scripts(Vec<Vec<WsStep>>),
+    /// Every connection the same answers.
+    Answers(Answers),
+}
+
 /// A WebSocket server on this machine that follows a script: the first
 /// connection the first script, and so on. Connections beyond the scripts
 /// get the last one again.
@@ -496,6 +530,10 @@ impl WsSeen {
 /// A script that has come to its end without closing the connection
 /// leaves it open, and the server goes on noting what it is sent until
 /// the other side leaves.
+///
+/// A server can answer what it is sent in place of following a script
+/// in order ([`answering`](Self::answering)), for a client that keeps a
+/// connection and does not always ask the same things on it.
 ///
 /// It stops when it is dropped.
 #[derive(Debug)]
@@ -512,11 +550,40 @@ impl WsServer {
     /// # Panics
     ///
     /// The machine gives it no port to listen on.
+    pub async fn start(scripts: Vec<Vec<WsStep>>) -> Self {
+        Self::serving(Follows::Scripts(scripts)).await
+    }
+
+    /// Starts a server that answers what it is sent, on every
+    /// connection, in whatever order it is sent and as often.
+    ///
+    /// `script` is read as answers: each [`WsStep::Hear`] in it is what
+    /// an answer is to, and the steps up to the next one are the answer.
+    /// A message of text is answered by the first answer that is to
+    /// something in it, and one that none is to is noted and passed
+    /// over. What comes before the first `Hear` is said when a
+    /// connection opens.
+    ///
+    /// A script that is followed in order waits for the one thing that
+    /// is next in it, and whatever else it is sent is lost on it. That
+    /// holds a client to an order, which is what a test of one exchange
+    /// wants. It is wrong for a provider whose client keeps its
+    /// connection from one session to the next: a session that ends
+    /// before it has asked everything leaves the script waiting, and
+    /// the next session is answered nothing.
+    ///
+    /// # Panics
+    ///
+    /// The machine gives it no port to listen on.
+    pub async fn answering(script: Vec<WsStep>) -> Self {
+        Self::serving(Follows::Answers(Answers::of(script))).await
+    }
+
     #[expect(
         clippy::unwrap_used,
         reason = "a test that cannot be set up has failed"
     )]
-    pub async fn start(scripts: Vec<Vec<WsStep>>) -> Self {
+    async fn serving(follows: Follows) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -525,7 +592,13 @@ impl WsServer {
         let serving = tokio::spawn(async move {
             let mut served = 0_usize;
             while let Ok((stream, _)) = listener.accept().await {
-                let script = scripts.get(served).or_else(|| scripts.last()).cloned();
+                let follows = match &follows {
+                    Follows::Scripts(scripts) => {
+                        let script = scripts.get(served).or_else(|| scripts.last()).cloned();
+                        Follows::Scripts(vec![script.unwrap_or_default()])
+                    }
+                    answers @ Follows::Answers(_) => answers.clone(),
+                };
                 let connection = Connection {
                     index: served,
                     seen: Arc::clone(&seen_by_server),
@@ -534,7 +607,7 @@ impl WsServer {
                 served += 1;
                 let ended = ended.clone();
                 tokio::spawn(async move {
-                    connection.serve(stream, script.unwrap_or_default()).await;
+                    connection.serve(stream, follows).await;
                     ended.send_modify(|count| *count += 1);
                 });
             }
@@ -595,8 +668,12 @@ impl Connection {
         }
     }
 
-    async fn serve(&self, mut stream: TcpStream, script: Vec<WsStep>) {
-        if let Some(WsStep::Refuse(status, body)) = script.first() {
+    async fn serve(&self, mut stream: TcpStream, follows: Follows) {
+        let (first, answers) = match follows {
+            Follows::Scripts(scripts) => (scripts.into_iter().next().unwrap_or_default(), None),
+            Follows::Answers(answers) => (answers.first, Some(answers.to)),
+        };
+        if let Some(WsStep::Refuse(status, body)) = first.first() {
             self.refuse(&mut stream, *status, body).await;
             return;
         }
@@ -631,55 +708,84 @@ impl Connection {
         // The last message a step waited for: what is said next may
         // repeat names out of it.
         let mut waited_for = String::new();
-        for step in script {
-            match step {
-                WsStep::Refuse(..) => {}
-                WsStep::Say(text) => {
-                    let text = repeating(&text, &waited_for);
-                    if socket.send(Message::text(text)).await.is_err() {
-                        return;
-                    }
-                }
-                WsStep::SayBytes(bytes) => {
-                    if socket.send(Message::binary(bytes)).await.is_err() {
-                        return;
-                    }
-                }
-                WsStep::Hear(wanted) => loop {
-                    match self.heard(&mut socket).await {
-                        Some(WsHeard::Text(text)) if text.contains(&wanted) => {
-                            waited_for = text;
-                            break;
-                        }
-                        Some(_) => {}
-                        None => return,
-                    }
-                },
-                WsStep::HearBytes => loop {
-                    match self.heard(&mut socket).await {
-                        Some(WsHeard::Bytes(_)) => break,
-                        Some(WsHeard::Text(_)) => {}
-                        None => return,
-                    }
-                },
-                WsStep::Pause(pause) => tokio::time::sleep(pause).await,
-                WsStep::Close(code, reason) => {
-                    let frame = CloseFrame {
-                        code: code.into(),
-                        reason: reason.into(),
-                    };
-                    let _ = socket.close(Some(frame)).await;
-                    // Until the other side has answered the close, but
-                    // not for ever: a connection that nobody reads at
-                    // the other end never answers.
-                    let answered = async { while self.heard(&mut socket).await.is_some() {} };
-                    let _ = tokio::time::timeout(CLOSE_WAIT, answered).await;
-                    return;
-                }
-                WsStep::Cut => return,
+        for step in &first {
+            if !self.does(&mut socket, step, &mut waited_for).await {
+                return;
             }
         }
-        while self.heard(&mut socket).await.is_some() {}
+        // What is sent from here on is noted, and answered where there
+        // are answers and one of them is to it.
+        while let Some(heard) = self.heard(&mut socket).await {
+            let (Some(answers), WsHeard::Text(text)) = (&answers, heard) else {
+                continue;
+            };
+            let Some((_, says)) = answers.iter().find(|(wanted, _)| text.contains(wanted)) else {
+                continue;
+            };
+            waited_for = text;
+            for step in says {
+                if !self.does(&mut socket, step, &mut waited_for).await {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Does one step of a script. `false` when the connection is over
+    /// with it.
+    async fn does(
+        &self,
+        socket: &mut WebSocketStream<TcpStream>,
+        step: &WsStep,
+        waited_for: &mut String,
+    ) -> bool {
+        match step {
+            WsStep::Refuse(..) => {}
+            WsStep::Say(text) => {
+                let text = repeating(text, waited_for);
+                if socket.send(Message::text(text)).await.is_err() {
+                    return false;
+                }
+            }
+            WsStep::SayBytes(bytes) => {
+                if socket.send(Message::binary(bytes.clone())).await.is_err() {
+                    return false;
+                }
+            }
+            WsStep::Hear(wanted) => loop {
+                match self.heard(socket).await {
+                    Some(WsHeard::Text(text)) if text.contains(wanted) => {
+                        *waited_for = text;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            },
+            WsStep::HearBytes => loop {
+                match self.heard(socket).await {
+                    Some(WsHeard::Bytes(_)) => break,
+                    Some(WsHeard::Text(_)) => {}
+                    None => return false,
+                }
+            },
+            WsStep::Pause(pause) => tokio::time::sleep(*pause).await,
+            WsStep::Close(code, reason) => {
+                let frame = CloseFrame {
+                    code: (*code).into(),
+                    reason: reason.as_str().into(),
+                };
+                let _ = socket.close(Some(frame)).await;
+                // Until the other side has answered the close, but not
+                // for ever: a connection that nobody reads at the other
+                // end never answers.
+                let answered = async { while self.heard(socket).await.is_some() {} };
+                let _ = tokio::time::timeout(CLOSE_WAIT, answered).await;
+                return false;
+            }
+            WsStep::Cut => return false,
+        }
+        true
     }
 
     /// Answers a request for a connection with a status, as a server
@@ -868,6 +974,134 @@ mod tests {
         }
         drop(socket);
         assert_eq!(server.over(2).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_websocket_server_that_answers_is_asked_in_any_order_and_as_often() {
+        let server = WsServer::answering(WsStep::script(
+            "< {\"type\":\"open\"}\n\
+             > \"say\":\"one\n\
+             < {\"one\":\"{{id}}\"}\n\
+             < {\"more\":\"{{id}}\"}\n\
+             > \"say\":\"two\n\
+             < {\"two\":\"{{id}}\"}\n\
+             > \"end\":true\n\
+             < {\"over\":\"{{id}}\"}\n\
+             > \"say\":\"one\n\
+             < never: an answer before this one is to the same\n",
+        ))
+        .await;
+
+        // Two connections, the second as the first: no connection takes
+        // what another was to be answered.
+        for connection in 1..=2 {
+            let (mut socket, _) = tokio_tungstenite::connect_async(server.url("/"))
+                .await
+                .unwrap();
+            // The second thing first, the first twice, something there
+            // is no answer to, and bytes: a script in order would wait
+            // for the first for ever.
+            let asked = [
+                r#"{"say":"two","id":"a"}"#,
+                r#"{"say":"one","id":"b"}"#,
+                r#"{"say":"three","id":"c"}"#,
+                r#"{"say":"one","id":"d"}"#,
+                r#"{"end":true,"id":"e"}"#,
+            ];
+            for text in asked {
+                socket.send(Message::text(text)).await.unwrap();
+            }
+            socket.send(Message::binary(vec![7_u8])).await.unwrap();
+            socket
+                .send(Message::text(r#"{"end":true,"id":"f"}"#))
+                .await
+                .unwrap();
+            let mut said = Vec::new();
+            for _ in 0..8 {
+                let message = socket.next().await.unwrap().unwrap();
+                said.push(message.into_text().unwrap().as_str().to_owned());
+            }
+            assert_eq!(
+                said,
+                [
+                    r#"{"type":"open"}"#,
+                    r#"{"two":"a"}"#,
+                    r#"{"one":"b"}"#,
+                    r#"{"more":"b"}"#,
+                    r#"{"one":"d"}"#,
+                    r#"{"more":"d"}"#,
+                    r#"{"over":"e"}"#,
+                    r#"{"over":"f"}"#,
+                ],
+                "{connection}"
+            );
+            socket.close(None).await.unwrap();
+            // All of it was noted, answered or not.
+            let seen = server.over(connection).await;
+            assert_eq!(seen.len(), connection);
+            assert_eq!(seen[connection - 1].texts().count(), 6);
+            assert_eq!(seen[connection - 1].messages.len(), 7);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_websocket_server_that_follows_a_script_says_it_once() {
+        let server = WsServer::start(vec![WsStep::script("> one\n< two\n")]).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(server.url("/"))
+            .await
+            .unwrap();
+        // What the script waited for comes twice: it is answered once,
+        // and the second time is noted and no more.
+        socket.send(Message::text("one")).await.unwrap();
+        socket.send(Message::text("one")).await.unwrap();
+        socket.close(None).await.unwrap();
+        let mut said = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Text(text) = message {
+                said.push(text.as_str().to_owned());
+            }
+        }
+        assert_eq!(said, ["two"]);
+        let seen = server.over(1).await;
+        assert_eq!(seen[0].texts().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_websocket_server_that_answers_can_end_a_connection() {
+        let server = WsServer::answering(WsStep::script(
+            "> go\n\
+             < going\n\
+             ! 4002 that is all\n\
+             > more\n\
+             < never\n",
+        ))
+        .await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(server.url("/"))
+            .await
+            .unwrap();
+        socket.send(Message::text("more or less")).await.unwrap();
+        let first = socket.next().await.unwrap().unwrap();
+        assert_eq!(first.into_text().unwrap().as_str(), "never");
+        socket.send(Message::text("go")).await.unwrap();
+        let second = socket.next().await.unwrap().unwrap();
+        assert_eq!(second.into_text().unwrap().as_str(), "going");
+        match socket.next().await.unwrap().unwrap() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Library(4002));
+                assert_eq!(frame.reason.as_str(), "that is all");
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(socket);
+        assert_eq!(server.over(1).await.len(), 1);
+
+        // And one that refuses refuses, as a script does.
+        let refusing = WsServer::answering(WsStep::script("? 401 {\"error\":\"no\"}")).await;
+        assert!(
+            tokio_tungstenite::connect_async(refusing.url("/"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
