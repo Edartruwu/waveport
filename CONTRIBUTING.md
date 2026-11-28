@@ -25,7 +25,7 @@ The instruction-count benchmarks also need Valgrind and `cargo install --locked 
 
 ### Model files
 
-Model weights are not committed, and neither is ONNX Runtime, the library that runs them. `assets/assets.lock.toml` pins each file to an address that never changes what it serves, a SHA-256 and a licence. The library is pinned once for each platform, as the file inside the archive its project releases:
+Model weights are not committed, and neither is ONNX Runtime, the library that runs them. `assets/assets.lock.toml` pins each file to an address that never changes what it serves, a SHA-256 and a licence. The library is pinned once for each platform, as the file inside the package its project publishes on nuget.org, which is a zip archive: `unzip` takes it out on Linux and macOS, and the `tar` Windows comes with on Windows. The project's release page on GitHub, where it was first taken from, has answered 404 since 17 November 2026.
 
 ```sh
 cargo xtask fetch-assets           # download into target/assets/ and verify
