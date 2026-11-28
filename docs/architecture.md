@@ -789,7 +789,7 @@ Of the three, phase 1 has the second on one machine: a process that died is foll
 
 Measured on the machine this was written on, with the file on an NVMe disk under ext4: one session that waits for its records waits 1.5 ms, and 64 sessions that hand theirs over together wait 3.6 ms between them. In two phases one session waits about 4 ms, between 3 and 7 from one run to the next. Without a disk the same commits take 0.07 ms and 1.1 ms: the sync is most of a commit. These are times on one machine, read by `cargo bench --bench wall_journal`, and gate nothing.
 
-What the journal in a file does not do yet. It uses redb 4.5.0, whose repair can open a file that is damaged in both of its commit slots as an empty one; 4.6.0 mends that, was published on 13 November 2026, and is taken once it is a week old, as every dependency is. The whole file is read and checked each time it is opened. Nothing but ending a call takes it out of the file. And the plain segment file that was planned as a fallback behind the same port is not written: redb has held in every test of section 14.
+It uses redb 4.6.0. The repair of 4.5.0 could open a file that is damaged in both of its commit slots as an empty one, and that of 4.6.0 reports it corrupted. What the journal in a file does not do yet: the whole file is read and checked each time it is opened. Nothing but ending a call takes it out of the file. And the plain segment file that was planned as a fallback behind the same port is not written: redb has held in every test of section 14.
 
 How the media moves during a migration depends on the transport: through an SFU or relay it re-joins (gap of 300 ms or less); direct WebRTC uses an ICE restart (0.3 to 1 s); a carrier WebSocket is bound to its TCP connection and cannot move unless a thin media edge holds that socket.
 
@@ -994,7 +994,7 @@ Versions and licences were checked against crates.io on 14 November 2026.
 | A carrier's signature | `ring` 0.17.14 | The cryptography that is under `rustls` already. A signature is compared by it, in a time that does not tell how much of it fits. Twilio signs with HMAC-SHA1, which is kept for that and used for nothing else |
 | MCP | `rmcp` 3.10.0 | Official SDK |
 | Bus | `async-nats` 0.52.0, `redis` 1.8.2 | `fred` is dormant |
-| Stores | `sqlx` 0.9.0 (Postgres), `redb` 4.5.0 (local journal; 4.6.0 once it is a week old), `object_store` 0.14.2, `moka` 0.12.16 | Snapshots are versioned serde records, not `rkyv` archives; see section 9 |
+| Stores | `sqlx` 0.9.0 (Postgres), `redb` 4.6.0 (local journal), `object_store` 0.14.2, `moka` 0.12.16 | Snapshots are versioned serde records, not `rkyv` archives; see section 9 |
 | Knowledge | `qdrant-client` 1.20.0, `lancedb` 0.41.0, `pgvector` 0.4.2, `fastembed` 7.7.0 | |
 | Observability | `opentelemetry`, `opentelemetry_sdk` and `opentelemetry-otlp` 0.33.1, over HTTP with protobuf and no gRPC; later `tracing` 0.1.44, `tracing-opentelemetry` 0.34.0, `metrics` 0.24.6, `dial9-tokio-telemetry` 0.5.8 | In use since phase 1: the three `opentelemetry` crates, in `waveport-telemetry-otel` only. GenAI attribute names are defined in-repo; the upstream constants are deprecated |
 | Bindings and plugins | `pyo3` 0.30.1, `napi` 3.16.2, `uniffi` 0.32.2, `wasm-bindgen` 0.2.130, `wasmtime` 50.0.1 with `wit-bindgen` 0.63.0 | WASI 0.3 (June 2026) gives plugins native async streams |
