@@ -1,0 +1,7 @@
+{"event":"connected","version":"1.0.0"}
+{"event":"start","sequence_number":"1","start":{"user_id":"3e6f995f-85f7-4705-9741-53b116d28237","call_control_id":"v3:made-up-call-control-id","call_session_id":"d2a2f9a6-1a1d-11ee-be7b-02420a0d7e68","from":"+15550100","to":"+15550101","tags":["made-up"],"client_state":"aGF2ZSBhIG5pY2UgZGF5ID1d","custom_parameters":{"ticket":"wpc1_madeup","waveport_call":"CA-made-up","waveport_account":"AC-made-up"},"media_format":{"encoding":"L16","sample_rate":16000,"channels":1}},"stream_id":"32de0dea-53cb-4b21-89b4-9bbe2ebc4a8d"}
+{"event":"media","sequence_number":"4","media":{"track":"inbound","chunk":"2","timestamp":"5","payload":"AAABAAIAAwAEAA=="},"stream_id":"32de0dea-53cb-4b21-89b4-9bbe2ebc4a8d"}
+{"event":"dtmf","stream_id":"32de0dea-53cb-4b21-89b4-9bbe2ebc4a8d","occurred_at":"2025-06-05T08:54:19.698408Z","sequence_number":"5","dtmf":{"digit":"1"}}
+{"event":"mark","sequence_number":"6","stream_id":"32de0dea-53cb-4b21-89b4-9bbe2ebc4a8d","mark":{"name":"r0.320"}}
+{"event":"stop","sequence_number":"7","stream_id":"32de0dea-53cb-4b21-89b4-9bbe2ebc4a8d","stop":{"user_id":"3e6f995f-85f7-4705-9741-53b116d28237","call_control_id":"v3:made-up-call-control-id"}}
+{"event":"error","stream_id":"32de0dea-53cb-4b21-89b4-9bbe2ebc4a8d","payload":{"code":100004,"title":"invalid_media","detail":"The media could not be read."}}

@@ -118,7 +118,9 @@ pub struct Control {
 /// ```
 ///
 /// Twilio is then told to ask `https://voice.example/v1/telephony/twilio/voice`
-/// when a call comes in.
+/// when a call comes in. Telnyx (`[telephony.telnyx]`) and Plivo
+/// (`[telephony.plivo]`) are told to ask at their own names in the same
+/// place.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Telephony {
@@ -133,6 +135,12 @@ pub struct Telephony {
     /// The calls that Twilio brings.
     #[serde(default)]
     pub twilio: Option<Twilio>,
+    /// The calls that Telnyx brings.
+    #[serde(default)]
+    pub telnyx: Option<Telnyx>,
+    /// The calls that Plivo brings.
+    #[serde(default)]
+    pub plivo: Option<Plivo>,
 }
 
 /// The calls that Twilio brings.
@@ -158,6 +166,54 @@ pub struct Twilio {
     pub signed_streams: bool,
 }
 
+/// The calls that Telnyx brings, from a TeXML application whose voice
+/// address is the daemon's and which asks it with a `POST`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telnyx {
+    /// The agent that answers, by its name. It hears and speaks.
+    pub agent: String,
+    /// The account's public key, in base64, as Telnyx's portal shows it
+    /// under its keys. Telnyx signs its requests with the key it is the
+    /// public half of. It is no secret, so it is written here.
+    pub public_key: String,
+    /// The account whose calls are answered, as TeXML names it
+    /// (`AccountSid`). Left out, every call that is signed with the key
+    /// is.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// Whether a stream is turned away whose request is not signed as
+    /// Telnyx signs. Left out, a stream is let in by what the answer to
+    /// its call gave it to say, which is good once, and one that is not
+    /// signed is said once where the daemon runs: how Telnyx signs the
+    /// request for a stream is written down, and has not been held
+    /// against Telnyx.
+    #[serde(default)]
+    pub signed_streams: bool,
+}
+
+/// The calls that Plivo brings, to an application whose answer address
+/// is the daemon's and which asks it with a `POST`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plivo {
+    /// The agent that answers, by its name. It hears and speaks.
+    pub agent: String,
+    /// The name of the environment variable that holds the auth token
+    /// of the account, which is what Plivo signs its requests with. The
+    /// token itself is never written here. Plivo names no account where
+    /// it asks: the token is what says whose a call is.
+    pub token_env: String,
+    /// Whether a stream is turned away whose request is not signed as
+    /// Plivo signs. Left out, a stream is let in by what the answer to
+    /// its call gave it to say, which is good once, and one that is not
+    /// signed is said once where the daemon runs: how Plivo signs the
+    /// request for a stream is only in its libraries, and changed on
+    /// 23 November 2026.
+    #[serde(default)]
+    pub signed_streams: bool,
+}
+
 impl Telephony {
     /// What follows `https://` in the address carriers reach the
     /// daemon at: its name, and its port if it says one.
@@ -171,7 +227,32 @@ impl Telephony {
     /// Whether any carrier's calls are answered.
     #[must_use]
     pub const fn answers(&self) -> bool {
-        self.twilio.is_some()
+        self.twilio.is_some() || self.telnyx.is_some() || self.plivo.is_some()
+    }
+
+    /// The carriers whose calls are answered, each by its name, with the
+    /// agent that answers and the variable its token is in, for one that
+    /// signs with a token.
+    fn carriers(&self) -> Vec<(&'static str, &str, Option<&str>)> {
+        let mut carriers = Vec::new();
+        if let Some(twilio) = &self.twilio {
+            carriers.push((
+                "twilio",
+                twilio.agent.as_str(),
+                Some(twilio.token_env.as_str()),
+            ));
+        }
+        if let Some(telnyx) = &self.telnyx {
+            carriers.push(("telnyx", telnyx.agent.as_str(), None));
+        }
+        if let Some(plivo) = &self.plivo {
+            carriers.push((
+                "plivo",
+                plivo.agent.as_str(),
+                Some(plivo.token_env.as_str()),
+            ));
+        }
+        carriers
     }
 }
 
@@ -605,34 +686,36 @@ impl Config {
                     .to_owned(),
             ));
         }
-        let Some(twilio) = &telephony.twilio else {
-            return Ok(());
-        };
-        if telephony.public.is_none() {
-            return Err(Failure(
-                "`telephony.twilio` answers calls, and `telephony.public` does not say where \
-                 Twilio reaches the daemon: it signs what it asks with that address"
-                    .to_owned(),
-            ));
+        for (carrier, agent, token_env) in telephony.carriers() {
+            if telephony.public.is_none() {
+                return Err(Failure(format!(
+                    "`telephony.{carrier}` answers calls, and `telephony.public` does not say \
+                     where {carrier} reaches the daemon: it signs what it asks with that address"
+                )));
+            }
+            if token_env.is_some_and(|name| name.trim().is_empty()) {
+                return Err(Failure(format!(
+                    "`telephony.{carrier}.token_env` names the environment variable that holds \
+                     the account's auth token"
+                )));
+            }
+            match self.agents.get(agent) {
+                None => {
+                    return Err(Failure(format!(
+                        "`telephony.{carrier}.agent` names {agent:?}, and there is no agent of \
+                         that name"
+                    )));
+                }
+                Some(known) if known.speech.is_none() => {
+                    return Err(Failure(format!(
+                        "the agent {agent} answers calls and neither hears nor speaks: it has no \
+                         `speech`"
+                    )));
+                }
+                Some(_) => {}
+            }
         }
-        if twilio.token_env.trim().is_empty() {
-            return Err(Failure(
-                "`telephony.twilio.token_env` names the environment variable that holds the \
-                 account's auth token"
-                    .to_owned(),
-            ));
-        }
-        match self.agents.get(&twilio.agent) {
-            None => Err(Failure(format!(
-                "`telephony.twilio.agent` names {:?}, and there is no agent of that name",
-                twilio.agent
-            ))),
-            Some(agent) if agent.speech.is_none() => Err(Failure(format!(
-                "the agent {} answers calls and neither hears nor speaks: it has no `speech`",
-                twilio.agent
-            ))),
-            Some(_) => Ok(()),
-        }
+        Ok(())
     }
 
     /// What the agents of the daemon share. Where its threads run is

@@ -41,7 +41,7 @@ Waveport follows a ports-and-adapters design with a domain-driven core. Dependen
 | `crates/adapters/tts/elevenlabs` | Speech synthesis by ElevenLabs, with the time of every character |
 | `crates/adapters/transport/local-audio` | The microphone and loudspeaker of this machine, or a caller who follows a script |
 | `crates/adapters/transport/websocket` | A far end that connects over a WebSocket, and the client for it. For this machine and networks that are trusted |
-| `crates/adapters/transport/telephony-ws` | A telephone call that a carrier streams over a WebSocket, with Twilio as its first carrier, and a stand-in for a carrier for tests. Not yet held against a carrier |
+| `crates/adapters/transport/telephony-ws` | A telephone call that a carrier streams over a WebSocket, from Twilio, Telnyx or Plivo, and a stand-in for a carrier for tests. Not yet held against a carrier |
 | `crates/adapters/transport/webrtc` | A browser on a WebRTC call, and a client for it without a browser. Not yet held against a browser |
 | `crates/adapters/store/memory` | A journal that lasts as long as its process |
 | `crates/adapters/store/journal` | A journal in a file on this machine, from which a session goes on after its process died |
@@ -208,19 +208,27 @@ processors = [2, 3]    # one for each shard, by the system's number for it
 
 Nothing is kept anywhere unless the file says where: only whoever runs the machine knows which processors are whose ([decision 0003](docs/decisions/0003-shard-pinning.md)).
 
-**On the telephone.** A daemon answers the calls Twilio brings to a number, with an agent that hears and speaks:
+**On the telephone.** A daemon answers the calls Twilio, Telnyx or Plivo bring to a number, with an agent that hears and speaks:
 
 ```toml
 [telephony]
-public = "https://voice.example"     # where Twilio reaches the daemon
+public = "https://voice.example"     # where carriers reach the daemon
 
 [telephony.twilio]
 agent = "front-desk"
 token_env = "TWILIO_AUTH_TOKEN"      # the environment variable that holds the account's auth token
 # account = "AC…"                    # answer the calls of this account only
+
+[telephony.telnyx]                    # a TeXML application, set to ask with a POST
+agent = "front-desk"
+public_key = "…"                     # the account's public key, in base64, as its portal shows it
+
+[telephony.plivo]                     # an application set to ask with a POST
+agent = "front-desk"
+token_env = "PLIVO_AUTH_TOKEN"
 ```
 
-The number is told, at Twilio, to ask `https://voice.example/v1/telephony/twilio/voice` when a call comes in. The daemon checks that the request is signed with the account's token, makes a session of the agent, and answers with the document that connects the call to a stream of its own (`wss://voice.example/v1/telephony/twilio/stream`), which whatever ends TLS in front of the daemon has to pass on as a WebSocket. The session is one like any other from there: an application follows it and writes to it with a control key. This is written from Twilio's documentation and tested against a stand-in for Twilio. **No call has been made through Twilio yet**, and the [architecture](docs/architecture.md), section 8.7, says what is not known until one is.
+The number is told, at Twilio, to ask `https://voice.example/v1/telephony/twilio/voice` when a call comes in, and likewise at the others with their names. The daemon checks that the request is signed as its carrier signs, makes a session of the agent, and answers with the document that connects the call to a stream of its own (`wss://voice.example/v1/telephony/twilio/stream`, and so on), which whatever ends TLS in front of the daemon has to pass on as a WebSocket. The session is one like any other from there: an application follows it and writes to it with a control key. This is written from the carriers' documentation and tested against a stand-in for each. **No call has been made through any of them yet**: that is left to whoever has an account, and [CONTRIBUTING](CONTRIBUTING.md) says what such a call is to find out and how to report it. Section 8.7 of the [architecture](docs/architecture.md) says what is not known until one is.
 
 **On a WebRTC call.** A daemon answers calls over WebRTC, for the sessions of its agents that hear and speak:
 

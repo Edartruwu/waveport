@@ -92,10 +92,10 @@ async fn taken(listener: &TcpListener) -> WsConn {
 
 /// A stand-in that has connected and said nothing yet, and the server's
 /// end of its connection.
-async fn connected() -> (WsConn, Sim) {
+async fn connected(carrier: Carrier) -> (WsConn, Sim) {
     let (listener, address) = stream().await;
     let connecting = tokio::spawn(async move {
-        Sim::connects(TWILIO, &address, &[], Ringing::made_up(7))
+        Sim::connects(carrier, &address, &[], Ringing::made_up(7))
             .await
             .unwrap()
     });
@@ -104,10 +104,10 @@ async fn connected() -> (WsConn, Sim) {
 }
 
 /// A call that a stand-in brings, before it has a session.
-async fn rings(parameters: &[(String, String)]) -> (Call, Sim) {
-    let (conn, mut sim) = connected().await;
+async fn rings(carrier: Carrier, parameters: &[(String, String)]) -> (Call, Sim) {
+    let (conn, mut sim) = connected(carrier).await;
     sim.begins(parameters).await.unwrap();
-    let call = Call::of(TWILIO, conn, STARTS_WITHIN).await.unwrap();
+    let call = Call::of(carrier, conn, STARTS_WITHIN).await.unwrap();
     (call, sim)
 }
 
@@ -191,8 +191,8 @@ impl Line {
 }
 
 /// A call with a session and a caller.
-async fn call() -> (Line, Sim) {
-    let (call, sim) = rings(&[]).await;
+async fn call(carrier: Carrier) -> (Line, Sim) {
+    let (call, sim) = rings(carrier, &[]).await;
     let mut line = Line {
         transport: call.transport(CALLER),
         seen: Vec::new(),
@@ -208,6 +208,7 @@ async fn call() -> (Line, Sim) {
 /// act. A check has its far end say what it played in so many words, so
 /// this one says no mark back by itself.
 struct Far {
+    carrier: Carrier,
     sim: Sim,
     /// The run whose audio follows, and whether it has ended.
     run: Option<(u32, bool)>,
@@ -216,13 +217,16 @@ struct Far {
 impl FarEnd for Far {
     async fn speak(&mut self, n: u16) -> Result<Bytes, PortError> {
         // 20 ms, no two pieces of it alike.
-        let piece: Vec<u8> = (0..160).map(|at| (n * 160 + at).to_le_bytes()[0]).collect();
+        let bytes = bytes_in(self.carrier.spoken(), 20);
+        let piece: Vec<u8> = (0..bytes)
+            .map(|at| (n * 1000 + at).to_le_bytes()[0])
+            .collect();
         self.sim.says(&piece).await?;
         Ok(piece.into())
     }
 
     async fn played(&mut self, run: u32, played: MediaDur) -> Result<(), PortError> {
-        let samples = Rate::Hz8000.samples_in(played);
+        let samples = self.carrier.spoken().clock().samples_in(played);
         self.sim.echoes(&format!("r{run}.{samples}")).await
     }
 
@@ -254,6 +258,8 @@ impl FarEnd for Far {
                         FarHeard::Begins(run)
                     }
                 },
+                // No check presses a key for the far end.
+                Some(Sent::Keys(_)) => continue,
                 // It lets go of all it holds, the newest run with it.
                 Some(Sent::Clear) => match self.run {
                     Some((run, _)) => FarHeard::Clear(run),
@@ -270,77 +276,116 @@ impl FarEnd for Far {
 }
 
 /// A transport that nobody has looked at yet, and its far end.
-async fn unseen() -> (CarrierTransport, Far) {
-    let (call, mut sim) = rings(&[]).await;
+async fn unseen(carrier: Carrier) -> (CarrierTransport, Far) {
+    let (call, mut sim) = rings(carrier, &[]).await;
     sim.waits_to_be_told();
-    (call.transport(CALLER), Far { sim, run: None })
+    let far = Far {
+        carrier,
+        sim,
+        run: None,
+    };
+    (call.transport(CALLER), far)
+}
+
+/// How many bytes `millis` of audio written as `codec` take.
+fn bytes_in(codec: Codec, millis: u16) -> u16 {
+    let samples = u16::try_from(codec.clock().samples_in(ms(u32::from(millis)))).unwrap();
+    match codec {
+        Codec::Pcm(_) => samples * 2,
+        Codec::G711(_) | Codec::Opus => samples,
+    }
 }
 
 #[tokio::test]
 async fn the_transport_keeps_the_rules_of_every_transport() {
-    let (mut transport, mut far) = unseen().await;
-    let hears = transport_hears(&mut transport, &mut far, CALLER).await;
-    assert_eq!(hears, Ok(()));
-    assert_eq!(far.sim.complaints(), [] as [String; 0]);
+    for carrier in Carrier::ALL {
+        let (mut transport, mut far) = unseen(carrier).await;
+        let hears = transport_hears(&mut transport, &mut far, CALLER).await;
+        assert_eq!(hears, Ok(()), "{carrier}");
+        assert_eq!(far.sim.complaints(), [] as [String; 0], "{carrier}");
 
-    let (mut transport, mut far) = unseen().await;
-    let speaks = transport_speaks(&mut transport, &mut far, CALLER).await;
-    assert_eq!(speaks, Ok(()));
-    assert_eq!(far.sim.complaints(), [] as [String; 0]);
+        let (mut transport, mut far) = unseen(carrier).await;
+        let speaks = transport_speaks(&mut transport, &mut far, CALLER).await;
+        assert_eq!(speaks, Ok(()), "{carrier}");
+        assert_eq!(far.sim.complaints(), [] as [String; 0], "{carrier}");
 
-    let (mut transport, mut far) = unseen().await;
-    let goodbye = transport_says_goodbye(&mut transport, &mut far, CALLER).await;
-    assert_eq!(goodbye, Ok(()));
-    assert_eq!(far.sim.complaints(), [] as [String; 0]);
+        let (mut transport, mut far) = unseen(carrier).await;
+        let goodbye = transport_says_goodbye(&mut transport, &mut far, CALLER).await;
+        assert_eq!(goodbye, Ok(()), "{carrier}");
+        assert_eq!(far.sim.complaints(), [] as [String; 0], "{carrier}");
 
-    let (mut transport, mut far) = unseen().await;
-    let left = transport_is_left(&mut transport, &mut far, CALLER).await;
-    assert_eq!(left, Ok(()));
-    assert_eq!(far.sim.complaints(), [] as [String; 0]);
+        let (mut transport, mut far) = unseen(carrier).await;
+        let left = transport_is_left(&mut transport, &mut far, CALLER).await;
+        assert_eq!(left, Ok(()), "{carrier}");
+        assert_eq!(far.sim.complaints(), [] as [String; 0], "{carrier}");
+    }
 }
 
 #[tokio::test]
 async fn a_transport_says_what_a_telephone_can_do() {
-    let (line, _sim) = call().await;
-    let caps = line.transport.caps();
-    let audio = caps.audio.unwrap();
-    assert_eq!(audio.inbound, Codec::G711(Law::Mu));
-    assert_eq!(audio.outbound, Codec::G711(Law::Mu));
-    assert!(audio.remote_buffer.clearable && audio.remote_buffer.reports_played);
-    assert!(!caps.text);
-    assert_eq!(caps.keys, Some(KeysOut::Tones));
+    for (carrier, codec, keys) in [
+        (TWILIO, Codec::G711(Law::Mu), KeysOut::Tones),
+        (Carrier::Telnyx, Codec::Pcm(Rate::Hz16000), KeysOut::Tones),
+        (
+            Carrier::Plivo,
+            Codec::Pcm(Rate::Hz16000),
+            KeysOut::OutOfBand,
+        ),
+    ] {
+        let (line, _sim) = call(carrier).await;
+        let caps = line.transport.caps();
+        let audio = caps.audio.unwrap();
+        assert_eq!((audio.inbound, audio.outbound), (codec, codec), "{carrier}");
+        assert!(audio.remote_buffer.clearable && audio.remote_buffer.reports_played);
+        assert!(!caps.text);
+        assert_eq!(caps.keys, Some(keys), "{carrier}");
+    }
 }
 
 #[tokio::test]
 async fn a_call_says_which_it_is_and_what_its_answer_gave_it() {
-    // What a server answers with is what the carrier reads, and what the
-    // carrier reads is what its stream says as it begins.
-    let given = [("once", "a-made-up-ticket"), ("note", "a<b & \"c\" 'd'")];
-    let answer = TWILIO.answer("wss://voice.example/stream", &given).unwrap();
-    assert_eq!(answer.content_type, "text/xml; charset=utf-8");
-    let answered = Answered::read(TWILIO, &answer.body).unwrap();
-    assert_eq!(answered.stream, "wss://voice.example/stream");
+    for carrier in Carrier::ALL {
+        // What a server answers with is what the carrier reads, and what
+        // the carrier reads is what its stream says as it begins.
+        let ringing = Ringing::made_up(7);
+        let form = ringing.form(carrier);
+        let about = carrier.asks_about(&form).unwrap();
+        assert_eq!(about.call, ringing.call, "{carrier}");
+        let given = [("once", "a-made-up-ticket"), ("note", "a<b & \"c\" 'd'")];
+        let answer = carrier
+            .answer("wss://voice.example/stream", about, &given)
+            .unwrap();
+        assert_eq!(answer.content_type, "text/xml; charset=utf-8");
+        let answered = Answered::read(carrier, &answer.body).unwrap();
+        assert_eq!(answered.stream, "wss://voice.example/stream", "{carrier}");
 
-    let (call, sim) = rings(&answered.parameters).await;
-    assert_eq!(call.carrier(), TWILIO);
-    let started = call.started();
-    assert_eq!(started.call, sim.ringing().call);
-    assert_eq!(started.stream, sim.ringing().stream);
-    assert_eq!(started.account.as_ref(), Some(&sim.ringing().account));
-    let said: Vec<(&str, &str)> = started
-        .parameters
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    assert_eq!(
-        said,
-        [("note", "a<b & \"c\" 'd'"), ("once", "a-made-up-ticket")]
-    );
+        let (call, sim) = rings(carrier, &answered.parameters).await;
+        assert_eq!(call.carrier(), carrier);
+        let started = call.started();
+        // The call is the one that was asked about, whatever the stream
+        // calls it.
+        assert_eq!(started.call, sim.ringing().call, "{carrier}");
+        assert_eq!(started.stream, sim.ringing().stream);
+        assert_eq!(started.heard, carrier.spoken(), "{carrier}");
+        let account = (carrier != Carrier::Plivo || started.account.is_some())
+            .then(|| sim.ringing().account.clone());
+        assert_eq!(started.account, account, "{carrier}");
+        let said: Vec<(&str, &str)> = started
+            .parameters
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [("note", "a<b & \"c\" 'd'"), ("once", "a-made-up-ticket")],
+            "{carrier}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn what_the_caller_says_arrives_in_packets_wherever_the_carrier_cuts_it() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     // 480 samples, no two alike that are near each other, in pieces
     // that end where no packet does.
     let said: Vec<u8> = (0..480_u16).map(|at| (at % 251).to_le_bytes()[0]).collect();
@@ -374,7 +419,7 @@ async fn what_the_caller_says_arrives_in_packets_wherever_the_carrier_cuts_it() 
 
 #[tokio::test]
 async fn the_session_is_told_what_the_caller_was_played_as_the_carrier_plays_it() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     for (at, fill) in [(0, 1), (1, 2), (2, 3)] {
         line.send(tag(1), at, fill, fill == 3);
     }
@@ -423,7 +468,7 @@ async fn the_session_is_told_what_the_caller_was_played_as_the_carrier_plays_it(
 
 #[tokio::test]
 async fn a_response_that_ends_without_audio_is_said_to_end() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     line.send(tag(1), 0, 9, false);
     let ends = FrameOut {
         tag: tag(1),
@@ -455,7 +500,7 @@ async fn a_response_that_ends_without_audio_is_said_to_end() {
 
 #[tokio::test]
 async fn what_a_carrier_throws_away_is_not_said_to_have_been_played() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     for at in 0..5 {
         line.send(tag(1), at, 1, false);
     }
@@ -488,7 +533,7 @@ async fn what_a_carrier_throws_away_is_not_said_to_have_been_played() {
 
 #[tokio::test]
 async fn what_was_left_of_an_earlier_response_goes_with_the_one_that_is_discarded() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     // A response that was sent to its end, and the carrier has played
     // half of it when the next one is begun and then let go of.
     line.send(tag(1), 0, 1, false);
@@ -526,7 +571,7 @@ async fn what_was_left_of_an_earlier_response_goes_with_the_one_that_is_discarde
 
 #[tokio::test]
 async fn a_mark_that_is_none_of_the_session_s_is_told_to_nobody() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     line.send(tag(1), 0, 1, true);
     line.sends(&mut sim, 3).await;
     line.until(2).await;
@@ -551,7 +596,7 @@ async fn a_mark_that_is_none_of_the_session_s_is_told_to_nobody() {
 
 #[tokio::test]
 async fn keys_arrive_as_keys_and_leave_as_tones_in_the_audio() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     for (n, key) in "0123456789*#".chars().enumerate() {
         line.during(sim.presses(Key::from_char(key).unwrap()))
             .await
@@ -595,8 +640,68 @@ async fn keys_arrive_as_keys_and_leave_as_tones_in_the_audio() {
 }
 
 #[tokio::test]
+async fn keys_leave_as_a_message_of_a_carrier_that_has_one() {
+    let (mut line, mut sim) = call(Carrier::Plivo).await;
+    line.during(sim.presses(Key::Star)).await.unwrap();
+    line.until(2).await;
+    let pressed = TransportEvent::Dtmf {
+        who: CALLER,
+        key: Key::Star,
+    };
+    assert_eq!(line.seen[1], pressed);
+    // A key the session presses is a message of Plivo's, and nothing in
+    // the audio.
+    for key in [Key::One, Key::Hash] {
+        line.transport
+            .try_control(TransportControl::Dtmf { key })
+            .unwrap();
+    }
+    let sent = line.sends(&mut sim, 2).await;
+    assert_eq!(
+        sent,
+        [Sent::Keys("1".to_owned()), Sent::Keys("#".to_owned())]
+    );
+    assert_eq!(sim.complaints(), [] as [String; 0]);
+}
+
+#[tokio::test]
+async fn a_frame_shorter_than_telnyx_takes_is_made_up_with_silence_and_counted_as_it_was() {
+    let (mut line, mut sim) = call(Carrier::Telnyx).await;
+    // 10 ms at 16 kHz, of samples of two bytes: the last of a response.
+    let payload = [3_u8; 320];
+    let frame = FrameOut {
+        tag: tag(1),
+        at: ms(0),
+        length: ms(10),
+        payload: &payload,
+        last: true,
+    };
+    line.transport.try_send(frame).unwrap();
+    let sent = line.sends(&mut sim, 3).await;
+    let Sent::Audio(audio) = &sent[1] else {
+        panic!("audio follows the mark where the response begins: {sent:?}");
+    };
+    assert_eq!(audio.len(), 640);
+    assert!(audio[..320].iter().all(|byte| *byte == 3));
+    assert!(audio[320..].iter().all(|byte| *byte == 0));
+    assert_eq!(
+        [&sent[0], &sent[2]],
+        [
+            &Sent::Mark("r0.0".to_owned()),
+            &Sent::Mark("r0.160.end".to_owned())
+        ]
+    );
+    // All of it is played, and what was heard of the response is the
+    // 10 ms that were its own.
+    line.during(sim.plays(320)).await.unwrap();
+    line.until(3).await;
+    assert_eq!(line.seen.last(), Some(&played(tag(1), 10)));
+    assert_eq!(sim.complaints(), [] as [String; 0]);
+}
+
+#[tokio::test]
 async fn what_a_carrier_says_that_is_not_understood_does_not_end_the_call() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     for odd in [
         "",
         "not a message",
@@ -617,7 +722,7 @@ async fn what_a_carrier_says_that_is_not_understood_does_not_end_the_call() {
 
 #[tokio::test]
 async fn a_carrier_that_is_gone_has_left_and_is_not_waited_for() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     // No word that the call is over: the stream closes.
     line.during(sim.drops()).await;
     line.until(3).await;
@@ -657,7 +762,7 @@ async fn a_carrier_that_is_gone_has_left_and_is_not_waited_for() {
 
 #[tokio::test]
 async fn a_call_that_the_carrier_says_is_over_is_over() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     // The carrier says so and leaves the stream as it is: the caller
     // has left all the same, and the stream is closed for it.
     line.during(sim.stops()).await.unwrap();
@@ -675,7 +780,7 @@ async fn a_call_that_the_carrier_says_is_over_is_over() {
 
 #[tokio::test]
 async fn a_session_that_ends_closes_the_stream_after_what_it_sent() {
-    let (mut line, mut sim) = call().await;
+    let (mut line, mut sim) = call(TWILIO).await;
     line.send(tag(1), 0, 4, true);
     let mut sent = Vec::new();
     {
@@ -713,7 +818,7 @@ async fn a_session_that_ends_closes_the_stream_after_what_it_sent() {
 
 #[tokio::test]
 async fn a_call_that_is_not_served_is_closed() {
-    let (call, mut sim) = rings(&[]).await;
+    let (call, mut sim) = rings(TWILIO, &[]).await;
     let both = async { tokio::join!(call.refuse(), sim.next()) };
     let ((), heard) = tokio::time::timeout(SOON, both).await.unwrap();
     assert_eq!(heard, Ok(None));
@@ -726,7 +831,7 @@ async fn no_call<F>(patience: Duration, begin: F) -> PortError
 where
     F: AsyncFnOnce(&mut Sim),
 {
-    let (conn, mut sim) = connected().await;
+    let (conn, mut sim) = connected(TWILIO).await;
     begin(&mut sim).await;
     let both = async { tokio::join!(Call::of(TWILIO, conn, patience), sim.next()) };
     let (call, closed) = tokio::time::timeout(SOON, both).await.unwrap();
@@ -785,7 +890,7 @@ async fn a_stream_that_does_not_begin_as_a_carrier_s_is_no_call() {
 
     // What a carrier may come to say before a call begins is passed
     // over, and the call begins.
-    let (conn, mut sim) = connected().await;
+    let (conn, mut sim) = connected(TWILIO).await;
     let news = r#"{"event":"region","name":"ie1"}"#;
     sim.tells(news.to_owned()).await.unwrap();
     sim.begins(&[]).await.unwrap();
@@ -806,7 +911,7 @@ async fn said_back(conn: &mut WsConn) -> String {
 
 #[tokio::test]
 async fn the_stand_in_holds_and_plays_and_throws_away_as_a_carrier_does() {
-    let (mut conn, mut sim) = connected().await;
+    let (mut conn, mut sim) = connected(TWILIO).await;
     let stream = sim.ringing().stream.clone();
     let mark = |name: &str| {
         format!(r#"{{"event":"mark","streamSid":"{stream}","mark":{{"name":"{name}"}}}}"#)
@@ -859,7 +964,7 @@ async fn the_stand_in_holds_and_plays_and_throws_away_as_a_carrier_does() {
 
 #[tokio::test]
 async fn the_stand_in_complains_of_what_a_carrier_warns_of() {
-    let (mut conn, mut sim) = connected().await;
+    let (mut conn, mut sim) = connected(TWILIO).await;
     let stream = sim.ringing().stream.clone();
     let wrong = [
         // A field the documentation does not show, at either depth.
@@ -947,5 +1052,110 @@ async fn the_stand_in_complains_of_what_a_carrier_warns_of() {
     assert_eq!(said[5]["mark"]["name"], "r0.160");
     for said in &said[1..] {
         assert_eq!(said["streamSid"], stream.as_str());
+    }
+}
+
+#[tokio::test]
+async fn a_stream_of_telnyx_s_hears_what_its_first_message_says_it_carries() {
+    // Asked for 16 kHz to the caller, a stream may say that what the
+    // caller says is G.711 at 8 kHz.
+    let (conn, mut sim) = connected(Carrier::Telnyx).await;
+    let start = r#"{"event":"start","sequence_number":"1","start":{"call_control_id":"v3:c","custom_parameters":{},"media_format":{"encoding":"PCMU","sample_rate":8000,"channels":1}},"stream_id":"s"}"#;
+    sim.tells(start.to_owned()).await.unwrap();
+    let call = Call::of(Carrier::Telnyx, conn, STARTS_WITHIN)
+        .await
+        .unwrap();
+    assert_eq!(call.started().heard, Codec::G711(Law::Mu));
+    let mut line = Line {
+        transport: call.transport(CALLER),
+        seen: Vec::new(),
+        closed: false,
+    };
+    let audio = line.transport.caps().audio.unwrap();
+    assert_eq!(audio.inbound, Codec::G711(Law::Mu));
+    assert_eq!(audio.outbound, Codec::Pcm(Rate::Hz16000));
+    // And it is cut into packets of 20 ms of G.711.
+    line.until(1).await;
+    line.during(sim.says(&[0x55; 320])).await.unwrap();
+    line.until(3).await;
+    let sizes: Vec<usize> = line.seen[1..]
+        .iter()
+        .map(|event| match event {
+            TransportEvent::Audio { payload, .. } => payload.len(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(sizes, [160, 160]);
+}
+
+#[tokio::test]
+async fn the_stand_in_complains_of_what_telnyx_and_plivo_warn_of() {
+    let (mut conn, mut sim) = connected(Carrier::Telnyx).await;
+    let wrong = [
+        // Less than 20 ms of audio, a field Telnyx does not show, and a
+        // key, which its stream does not take.
+        r#"{"event":"media","media":{"payload":"AAAA"}}"#,
+        r#"{"event":"clear","stream_id":"s"}"#,
+        r#"{"event":"dtmf","dtmf":{"digit":"1"}}"#,
+    ];
+    for message in wrong {
+        conn.send_text(message.to_owned()).await.unwrap();
+    }
+    conn.send_text(r#"{"event":"clear"}"#.to_owned())
+        .await
+        .unwrap();
+    assert_eq!(sim.next().await, Ok(Some(Sent::Clear)));
+    assert_eq!(
+        sim.complaints().len(),
+        wrong.len(),
+        "{:?}",
+        sim.complaints()
+    );
+
+    let (mut conn, mut sim) = connected(Carrier::Plivo).await;
+    let stream = sim.ringing().stream.clone();
+    let wrong = [
+        // Audio of another rate or kind than the stream's, keys that are
+        // none, and a checkpoint of another stream.
+        r#"{"event":"playAudio","media":{"contentType":"audio/x-l16","sampleRate":8000,"payload":"AAAA"}}"#.to_owned(),
+        r#"{"event":"playAudio","media":{"contentType":"audio/x-mulaw","sampleRate":16000,"payload":"AAAA"}}"#.to_owned(),
+        r#"{"event":"sendDTMF","dtmf":"1x"}"#.to_owned(),
+        r#"{"event":"sendDTMF","dtmf":""}"#.to_owned(),
+        r#"{"event":"checkpoint","streamId":"other","name":"r0.0"}"#.to_owned(),
+    ];
+    for message in &wrong {
+        conn.send_text(message.clone()).await.unwrap();
+    }
+    conn.send_text(format!(r#"{{"event":"clearAudio","streamId":"{stream}"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(sim.next().await, Ok(Some(Sent::Clear)));
+    assert_eq!(
+        sim.complaints().len(),
+        wrong.len(),
+        "{:?}",
+        sim.complaints()
+    );
+}
+
+#[tokio::test]
+async fn the_stand_in_takes_no_answer_that_would_not_play_what_the_session_sends() {
+    for (carrier, plays, other) in [
+        (
+            Carrier::Telnyx,
+            "<Response><Connect><Stream url=\"wss://v.example/s\" bidirectionalMode=\"rtp\" bidirectionalCodec=\"L16\" bidirectionalSamplingRate=\"16000\" enableReconnect=\"false\"></Stream></Connect></Response>",
+            "<Response><Connect><Stream url=\"wss://v.example/s\" bidirectionalMode=\"rtp\" bidirectionalCodec=\"PCMU\" bidirectionalSamplingRate=\"16000\" enableReconnect=\"false\"></Stream></Connect></Response>",
+        ),
+        (
+            Carrier::Plivo,
+            "<Response><Stream bidirectional=\"true\" keepCallAlive=\"true\" contentType=\"audio/x-l16;rate=16000\">wss://v.example/s</Stream></Response>",
+            "<Response><Stream bidirectional=\"true\" contentType=\"audio/x-l16;rate=16000\">wss://v.example/s</Stream></Response>",
+        ),
+    ] {
+        assert_eq!(
+            Answered::read(carrier, plays).unwrap().stream,
+            "wss://v.example/s"
+        );
+        assert_eq!(Answered::read(carrier, other), None, "{carrier}");
     }
 }

@@ -14,13 +14,17 @@
 //! written from the carriers' documentation, as read on the day each
 //! module names, and is tested against a stand-in that does what the
 //! documentation says a carrier does ([`sim`]). The first call through
-//! a real carrier is what will show where the two differ.
+//! a real carrier is what will show where the two differ. That call is
+//! left to whoever has an account: the repository's `CONTRIBUTING.md`
+//! says what it is to find out and how to report it.
 //!
 //! # The carriers
 //!
 //! | | Audio | What was played | Discarding | Keys out | A request is the carrier's when |
 //! |---|---|---|---|---|---|
 //! | [`Carrier::Twilio`] | G.711 µ-law at 8 kHz | a mark where a response begins and after every frame of it, which the carrier says back when it has played up to there | `clear` | tones in the audio | it is signed with the account's token (HMAC-SHA1 over the address and the fields of the form) |
+//! | [`Carrier::Telnyx`] | 16-bit samples at 16 kHz to the caller; from the caller what the stream says it sends, which is that or G.711 at 8 kHz | the same, with Telnyx's `mark` | `clear` | tones in the audio | it is signed with the account's Ed25519 key, over the time it was signed and its body, or the address of its stream, and was signed in the last five minutes |
+//! | [`Carrier::Plivo`] | 16-bit samples at 16 kHz, both ways | the same, with Plivo's `checkpoint`, said back as `playedStream` | `clearAudio` | a message on the stream (`sendDTMF`) | it is signed with the account's token (HMAC-SHA256 over the address, the fields of the form and a number used once) |
 //!
 //! # What the documentation taught
 //!
@@ -68,12 +72,72 @@
 //!   place of the account's token, which an account can turn on, is
 //!   refused and said to be that.
 //!
+//! Telnyx, read on 29 November 2026: "Media Streaming", "Stream call
+//! media over WebSocket", the TeXML verbs `<Stream>` and `<Connect>`,
+//! "TeXML instruction fetching", and how webhooks are signed.
+//!
+//! - **The audio to the caller is asked for in the answer**, as 16-bit
+//!   samples at 16 kHz (`bidirectionalMode="rtp"`, `bidirectionalCodec=
+//!   "L16"`, `bidirectionalSamplingRate="16000"`). **That is from a
+//!   sample of Telnyx's and from the page on media streaming, not from
+//!   the reference of `<Stream>`, which lists no L16.** What the caller
+//!   says arrives as the stream's first message says it does: the same,
+//!   or G.711 at 8 kHz, and nothing else is taken.
+//! - **The samples are little-endian** only by a tutorial of Telnyx's,
+//!   which says so of its L16 "despite the name". The reference says
+//!   nothing of it.
+//! - **A message of audio holds 20 ms of it or more.** A frame that is
+//!   shorter, the last of a response, is made up to 20 ms with silence,
+//!   and its mark says what of it was the response's.
+//! - **A stream that drops is not come back to** here: Telnyx would
+//!   connect again by itself, and the answer says it is not to
+//!   (`enableReconnect="false"`), since a session takes a stream that
+//!   ends for a call that is over.
+//! - **The stream names the call by another name than the request
+//!   that asked about it** (`call_control_id`, against `CallSid`). So
+//!   the answer gives the stream the name it was asked about, and the
+//!   account, as parameters of its own, and the stream says them back.
+//! - **A request is signed with the time it was signed.** The signature
+//!   is Ed25519, over the time and the body; for a stream, over the time
+//!   and its address. One signed more than five minutes from now, either
+//!   way, is not taken. **Whether the request that asks what to do with
+//!   a call is signed at all is not written down**: it is refused if it
+//!   is not. It is asked for here as a form that is posted, which a
+//!   TeXML application is set to; by itself it would be asked with a GET.
+//! - **Keys cannot be sent on the stream.** A key the session presses
+//!   is a tone in its audio, until a request to Telnyx's API presses it.
+//!
+//! Plivo, read on 29 November 2026: the XML element `<Stream>`, the
+//! guide and the reference of audio streaming, "Signature validation",
+//! and, where those do not say, the code of Plivo's own libraries.
+//!
+//! - **The audio is 16-bit samples at 16 kHz, both ways**
+//!   (`contentType="audio/x-l16;rate=16000"`), and **little-endian only
+//!   by what Plivo's simulator of a carrier sends**: the documentation
+//!   says nothing of it.
+//! - **A checkpoint is a mark**, and is said back as `playedStream` when
+//!   the caller has been played everything before it. What a discard
+//!   does with the checkpoints it throws away is not written down: none
+//!   of a response that was discarded is believed either way.
+//! - **What a stream is to say goes into `extraHeaders`**, for which the
+//!   documentation names only letters and digits, and two separators.
+//!   So a value is written as the hex digits of its bytes, pairs are
+//!   separated by `;`, and both separators are read.
+//! - **A request is signed with a number used once**, HMAC-SHA256 over
+//!   the address, the fields of its form and that number. The exact
+//!   string is only in Plivo's libraries, and is what is checked here.
+//!   The request for a stream is signed too, over its address; how
+//!   changed on 23 November 2026, and both ways are taken.
+//! - **The request that asks about a call names no account.** The
+//!   signature is what says whose it is.
+//!
 //! # For a server
 //!
 //! ```text
 //! // The carrier asks what to do with a call.
-//! carrier.verify(&token, &asked)?;
-//! let answer = carrier.answer("wss://voice.example/stream", &[("once", ticket)])?;
+//! carrier.verify(&key, &asked)?;
+//! let about = carrier.asks_about(&asked.form)?;
+//! let answer = carrier.answer("wss://voice.example/stream", about, &[("once", ticket)])?;
 //! // ... answer.body is the answer, as answer.content_type ...
 //!
 //! // The carrier connects, and the server makes a WebSocket of it.
@@ -90,15 +154,18 @@
 
 use core::fmt;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use waveport_adapter_kit::secret::Secret;
 use waveport_domain::event::Key;
-use waveport_ports::audio::Law;
+use waveport_ports::audio::{Codec, Law, Rate};
 use waveport_ports::transport::KeysOut;
 
 mod call;
+mod plivo;
 pub mod sim;
+mod telnyx;
 mod twilio;
 
 pub use crate::call::{Call, CarrierTransport, STARTS_WITHIN};
@@ -110,17 +177,25 @@ pub enum Carrier {
     /// Twilio's Media Streams, on a call that was connected to one
     /// (`<Connect><Stream>`).
     Twilio,
+    /// Telnyx's media streaming, on a call that a TeXML application
+    /// connected to a stream (`<Connect><Stream>`).
+    Telnyx,
+    /// Plivo's audio streams, on a call whose XML is a stream that keeps
+    /// it (`<Stream keepCallAlive="true">`).
+    Plivo,
 }
 
 impl Carrier {
     /// Every carrier there is.
-    pub const ALL: [Self; 1] = [Self::Twilio];
+    pub const ALL: [Self; 3] = [Self::Twilio, Self::Telnyx, Self::Plivo];
 
     /// What it is called in an address and in a configuration.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Twilio => "twilio",
+            Self::Telnyx => "telnyx",
+            Self::Plivo => "plivo",
         }
     }
 
@@ -130,11 +205,14 @@ impl Carrier {
         Self::ALL.into_iter().find(|carrier| carrier.name() == name)
     }
 
-    /// The law its audio is written in, at 8 kHz.
+    /// How the audio it plays to the caller is written, which its answer
+    /// asks for. What the caller says is written as its stream says, as
+    /// it begins ([`Started::heard`]).
     #[must_use]
-    pub const fn law(self) -> Law {
+    pub const fn spoken(self) -> Codec {
         match self {
-            Self::Twilio => Law::Mu,
+            Self::Twilio => Codec::G711(Law::Mu),
+            Self::Telnyx | Self::Plivo => Codec::Pcm(Rate::Hz16000),
         }
     }
 
@@ -142,49 +220,82 @@ impl Carrier {
     #[must_use]
     pub const fn keys_out(self) -> KeysOut {
         match self {
-            Self::Twilio => KeysOut::Tones,
+            Self::Twilio | Self::Telnyx => KeysOut::Tones,
+            Self::Plivo => KeysOut::OutOfBand,
         }
     }
 
-    /// The document a call is answered with, which connects it to the
-    /// stream at `stream` and gives the stream `parameters` to say as it
-    /// begins.
+    /// The document a call is answered with, which connects the call
+    /// `about` to the stream at `stream` and gives the stream
+    /// `parameters` to say as it begins.
     ///
     /// # Errors
     ///
     /// The carrier would not take the answer: the stream is not reached
     /// over TLS, its address says something after a `?`, or a parameter
-    /// is longer than one may be.
-    pub fn answer(self, stream: &str, parameters: &[(&str, &str)]) -> Result<Answer, Unanswerable> {
-        match self {
-            Self::Twilio => Ok(Answer {
-                content_type: "text/xml; charset=utf-8",
-                body: twilio::answer(stream, parameters)?,
-            }),
-        }
+    /// is one the carrier would not carry.
+    pub fn answer(
+        self,
+        stream: &str,
+        about: AskedAbout<'_>,
+        parameters: &[(&str, &str)],
+    ) -> Result<Answer, Unanswerable> {
+        let body = match self {
+            Self::Twilio => twilio::answer(stream, parameters)?,
+            Self::Telnyx => telnyx::answer(stream, about, parameters)?,
+            Self::Plivo => plivo::answer(stream, parameters)?,
+        };
+        Ok(Answer {
+            content_type: "text/xml; charset=utf-8",
+            body,
+        })
     }
 
     /// Whether a request is the carrier's: one that was made for the
-    /// account `secret` is of.
+    /// account `key` is of. For Twilio and Plivo `key` is the account's
+    /// auth token. For Telnyx it is the account's public key, in base64,
+    /// which is no secret and is held as one all the same.
     ///
     /// # Errors
     ///
-    /// It is not signed, or not with that secret, or in a way that is
-    /// not taken here. The error says which, and nothing of the secret
-    /// or of what the request was signed with.
-    pub fn verify(self, secret: &Secret, asked: &Asked<'_>) -> Result<(), Unverified> {
+    /// It is not signed, or not with that key, or too long ago, or in a
+    /// way that is not taken here. The error says which, and nothing of
+    /// the key or of what the request was signed with.
+    pub fn verify(self, key: &Secret, asked: &Asked<'_>) -> Result<(), Unverified> {
         match self {
-            Self::Twilio => twilio::verify(secret, asked),
+            Self::Twilio => twilio::verify(key, asked),
+            Self::Telnyx => telnyx::verify(key, asked),
+            Self::Plivo => plivo::verify(key, asked),
         }
     }
 
-    /// What the carrier signs a request to `url` with, whose form holds
-    /// `form`, for the account `secret` is of. For whoever stands in for
-    /// a carrier: a test, and [`sim`].
-    #[must_use]
-    pub fn sign(self, secret: &Secret, url: &str, form: &[(String, String)]) -> String {
+    /// Whether `key` is one [`verify`](Self::verify) can check a request
+    /// with: for Telnyx a public key of Ed25519 in base64, for the others
+    /// a token that is not empty.
+    ///
+    /// # Errors
+    ///
+    /// It is not: the error says what one is, and nothing of `key`.
+    pub fn takes(self, key: &Secret) -> Result<(), &'static str> {
         match self {
-            Self::Twilio => twilio::signature(secret, url, form),
+            Self::Twilio | Self::Plivo if key.expose().is_empty() => {
+                Err("the account's auth token is not empty")
+            }
+            Self::Twilio | Self::Plivo => Ok(()),
+            Self::Telnyx => telnyx::public_key(key).map(|_| ()),
+        }
+    }
+
+    /// The headers the carrier signs `asking` with, for the account
+    /// `key` is of: for Twilio and Plivo the auth token, for Telnyx the
+    /// seed of the account's key pair, in base64. For whoever stands in
+    /// for a carrier: a test, and [`sim`].
+    #[must_use]
+    pub fn signed(self, key: &Secret, asking: &Asking<'_>) -> Vec<(&'static str, String)> {
+        match self {
+            Self::Twilio => twilio::signed(key, asking),
+            Self::Telnyx => telnyx::signed(key, asking),
+            Self::Plivo => plivo::signed(key, asking),
         }
     }
 
@@ -196,43 +307,54 @@ impl Carrier {
             let found = form.iter().find(|(known, _)| known == name);
             found.map(|(_, value)| value.as_str())
         };
-        match self {
-            Self::Twilio => Some(AskedAbout {
-                call: field("CallSid").filter(|call| !call.is_empty())?,
-                account: field("AccountSid"),
-            }),
-        }
-    }
-
-    /// The header the carrier's signature is in, in lower case.
-    #[must_use]
-    pub const fn signed_in(self) -> &'static str {
-        match self {
-            Self::Twilio => "x-twilio-signature",
-        }
+        let (call, account) = match self {
+            Self::Twilio | Self::Telnyx => ("CallSid", Some("AccountSid")),
+            Self::Plivo => ("CallUUID", None),
+        };
+        Some(AskedAbout {
+            call: field(call).filter(|call| !call.is_empty())?,
+            account: account.and_then(field),
+        })
     }
 
     pub(crate) fn read(self, text: &str) -> Result<Heard, Malformed> {
         match self {
             Self::Twilio => twilio::read(text),
+            Self::Telnyx => telnyx::read(text),
+            Self::Plivo => plivo::read(text),
         }
     }
 
     pub(crate) fn media(self, stream: &str, audio: &[u8]) -> String {
         match self {
             Self::Twilio => twilio::media(stream, audio),
+            Self::Telnyx => telnyx::media(audio),
+            Self::Plivo => plivo::media(audio),
         }
     }
 
     pub(crate) fn mark(self, stream: &str, name: &str) -> String {
         match self {
             Self::Twilio => twilio::mark(stream, name),
+            Self::Telnyx => telnyx::mark(name),
+            Self::Plivo => plivo::checkpoint(stream, name),
         }
     }
 
     pub(crate) fn clear(self, stream: &str) -> String {
         match self {
             Self::Twilio => twilio::clear(stream),
+            Self::Telnyx => telnyx::clear(),
+            Self::Plivo => plivo::clear(stream),
+        }
+    }
+
+    /// The message that presses `key` for the caller, for a carrier that
+    /// has one.
+    pub(crate) fn press(self, key: Key) -> Option<String> {
+        match self {
+            Self::Twilio | Self::Telnyx => None,
+            Self::Plivo => Some(plivo::press(key)),
         }
     }
 }
@@ -258,14 +380,16 @@ pub struct AskedAbout<'a> {
 pub struct Started {
     /// The carrier's name for the stream.
     pub stream: String,
-    /// The carrier's name for the call. A call that was answered is not
-    /// answered again: a request that was signed once is signed for
-    /// good.
+    /// The carrier's name for the call, as it was asked about. A call
+    /// that was answered is not answered again: a request that was signed
+    /// once may be sent again.
     pub call: String,
     /// The account the call is of, where the carrier says.
     pub account: Option<String>,
     /// What the answer gave the stream to say.
     pub parameters: BTreeMap<String, String>,
+    /// How what the caller says is written.
+    pub heard: Codec,
 }
 
 /// The answer to a carrier that asks what to do with a call.
@@ -284,7 +408,8 @@ pub enum Unanswerable {
     NotSecure,
     /// The address of the stream says something after a `?` or a `#`.
     Query,
-    /// A parameter has no name, or is longer than one may be.
+    /// A parameter has no name, is longer than one may be, or has a name
+    /// the carrier would not carry.
     Parameter,
     /// Something holds a character a document cannot.
     Unwritable,
@@ -298,7 +423,10 @@ impl fmt::Display for Unanswerable {
                 "the address of a stream says nothing after a `?`: a carrier would not ask for \
                  it. What the stream is to say goes into parameters"
             }
-            Self::Parameter => "a parameter has a name, and is shorter than 500 characters in all",
+            Self::Parameter => {
+                "a parameter has a name of letters and digits, and is not longer than the \
+                 carrier carries"
+            }
             Self::Unwritable => "the answer holds a character a document cannot",
         })
     }
@@ -319,6 +447,9 @@ pub struct Asked<'a> {
     pub form: &'a [(String, String)],
     /// The body as it arrived.
     pub body: &'a [u8],
+    /// When it arrived, for a carrier that signs a request with the time
+    /// it was signed.
+    pub at: SystemTime,
 }
 
 impl<'a> Asked<'a> {
@@ -332,17 +463,36 @@ impl<'a> Asked<'a> {
     }
 }
 
+/// A request as a carrier makes it, to be signed by whoever stands in
+/// for one ([`Carrier::signed`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Asking<'a> {
+    /// The address it is made to, as the carrier was told it.
+    pub url: &'a str,
+    /// The fields of its form, if it posts one.
+    pub form: &'a [(String, String)],
+    /// Its body as it is sent: the form, written.
+    pub body: &'a [u8],
+    /// When it is signed.
+    pub at: SystemTime,
+    /// A number used once, for a carrier that signs with one.
+    pub nonce: &'a str,
+}
+
 /// Why a request is not taken for a carrier's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unverified {
     /// It is not signed.
     Unsigned,
-    /// It was not signed with the secret, or not as it arrived.
+    /// It was not signed with the key, or not as it arrived.
     Mismatch,
     /// Its body is not the one that was signed.
     Body,
     /// It was signed in a way that is not taken here.
     SignedOtherwise,
+    /// It says it was signed longer ago than a request is taken for, or
+    /// at a time still to come.
+    Stale,
 }
 
 impl fmt::Display for Unverified {
@@ -350,13 +500,16 @@ impl fmt::Display for Unverified {
         f.write_str(match self {
             Self::Unsigned => "the request is not signed",
             Self::Mismatch => {
-                "the request was not signed with the account's secret, or is not asked at the \
+                "the request was not signed with the account's key, or is not asked at the \
                  address it was signed for"
             }
             Self::Body => "the body of the request is not the one that was signed",
             Self::SignedOtherwise => {
                 "the request was signed with a key of its own, which is not taken here: the \
                  account's token is"
+            }
+            Self::Stale => {
+                "the request says it was signed more than five minutes from when it arrived"
             }
         })
     }
@@ -392,7 +545,7 @@ pub(crate) enum Malformed {
     Message,
     /// Its audio cannot be read.
     Audio,
-    /// The stream carries audio that is not a telephone's.
+    /// The stream carries audio that is not taken here.
     Format,
 }
 
@@ -406,9 +559,41 @@ impl Malformed {
     }
 }
 
+/// A value, written between the quotes of an attribute of a document,
+/// or as its text.
+pub(crate) fn attribute(value: &str, out: &mut String) -> Result<(), Unanswerable> {
+    for written in value.chars() {
+        match written {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // Nothing a document may hold as it is.
+            other if other.is_control() => return Err(Unanswerable::Unwritable),
+            other => out.push(other),
+        }
+    }
+    Ok(())
+}
+
+/// The digit a carrier writes for `digit`, if it is one key.
+pub(crate) fn key_of(digit: &str) -> Option<Key> {
+    let mut digits = digit.chars();
+    match (digits.next().and_then(Key::from_char), digits.next()) {
+        (Some(key), None) => Some(key),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Carrier;
+
+    fn form(fields: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
+        fields.iter().map(owned).collect()
+    }
 
     #[test]
     fn a_carrier_is_known_by_its_name() {
@@ -419,31 +604,57 @@ mod tests {
             assert!(carrier.name().bytes().all(|byte| byte.is_ascii_lowercase()));
         }
         assert_eq!(Carrier::named("Twilio"), None);
+        assert_eq!(Carrier::named("plivo "), None);
         assert_eq!(Carrier::named(""), None);
     }
 
     #[test]
     fn a_form_says_which_call_it_asks_about() {
-        let form = |fields: &[(&str, &str)]| -> Vec<(String, String)> {
-            let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
-            fields.iter().map(owned).collect()
-        };
-        let whole = form(&[
-            ("To", "+15550101"),
-            ("CallSid", "CA1"),
+        for carrier in [Carrier::Twilio, Carrier::Telnyx] {
+            let whole = form(&[
+                ("To", "+15550101"),
+                ("CallSid", "CA1"),
+                ("AccountSid", "AC1"),
+            ]);
+            let about = carrier.asks_about(&whole).unwrap();
+            assert_eq!((about.call, about.account), ("CA1", Some("AC1")));
+            let bare = form(&[("CallSid", "CA1")]);
+            assert_eq!(carrier.asks_about(&bare).unwrap().account, None);
+            // A form that names no call asks about none.
+            for none in [
+                form(&[]),
+                form(&[("CallSid", "")]),
+                form(&[("callsid", "CA1")]),
+                form(&[("CallUUID", "CA1")]),
+            ] {
+                assert_eq!(carrier.asks_about(&none), None, "{carrier}");
+            }
+        }
+        // Plivo names a call by its UUID, and no account: its signature
+        // says whose the call is.
+        let plivo = form(&[
+            ("CallUUID", "u1"),
             ("AccountSid", "AC1"),
+            ("From", "+15550100"),
         ]);
-        let about = Carrier::Twilio.asks_about(&whole).unwrap();
-        assert_eq!((about.call, about.account), ("CA1", Some("AC1")));
-        let bare = form(&[("CallSid", "CA1")]);
-        assert_eq!(Carrier::Twilio.asks_about(&bare).unwrap().account, None);
-        // A form that names no call asks about none.
-        for none in [
-            form(&[]),
-            form(&[("CallSid", "")]),
-            form(&[("callsid", "CA1")]),
-        ] {
-            assert_eq!(Carrier::Twilio.asks_about(&none), None);
+        let about = Carrier::Plivo.asks_about(&plivo).unwrap();
+        assert_eq!((about.call, about.account), ("u1", None));
+        for none in [form(&[("CallSid", "u1")]), form(&[("CallUUID", "")])] {
+            assert_eq!(Carrier::Plivo.asks_about(&none), None);
+        }
+    }
+
+    #[test]
+    fn a_key_is_one_a_carrier_s_requests_can_be_checked_with() {
+        use waveport_adapter_kit::secret::Secret;
+        for carrier in [Carrier::Twilio, Carrier::Plivo] {
+            assert!(carrier.takes(&Secret::new("a-made-up-token")).is_ok());
+            assert!(carrier.takes(&Secret::new("")).is_err(), "{carrier}");
+        }
+        let (_, public) = crate::sim::telnyx_keys();
+        assert!(Carrier::Telnyx.takes(&public).is_ok());
+        for none in ["", "a-made-up-token", "AAAA"] {
+            assert!(Carrier::Telnyx.takes(&Secret::new(none)).is_err(), "{none}");
         }
     }
 }

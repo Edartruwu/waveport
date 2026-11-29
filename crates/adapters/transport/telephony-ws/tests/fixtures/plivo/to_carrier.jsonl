@@ -1,0 +1,4 @@
+{"event":"playAudio","media":{"contentType":"audio/x-l16","sampleRate":16000,"payload":"AAABAAIAAwAEAA=="}}
+{"event":"checkpoint","streamId":"20170ada-f610-433b-8758-c02a2aab3662","name":"r0.320"}
+{"event":"clearAudio","streamId":"20170ada-f610-433b-8758-c02a2aab3662"}
+{"event":"sendDTMF","dtmf":"5"}

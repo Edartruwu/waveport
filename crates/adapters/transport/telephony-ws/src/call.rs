@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use waveport_adapter_kit::line::{Inbound, Packet, Runs};
 use waveport_adapter_kit::stream::{self, Commands, Either, Events, Receiver, Sender};
 use waveport_adapter_kit::ws::{WsConn, WsMessage};
+use waveport_domain::event::Key;
 use waveport_domain::ids::{OpTag, ParticipantId};
 use waveport_ports::audio::{Codec, Rate};
 use waveport_ports::error::{Full, PortError};
@@ -27,9 +28,6 @@ const ROOM: usize = 64;
 
 /// How long a carrier is given to close its end of a connection.
 const LAST_WORDS: Duration = Duration::from_millis(300);
-
-/// The rate of a telephone.
-const RATE: Rate = Rate::Hz8000;
 
 /// The name of the mark after `sent` samples of the response the far
 /// end knows as `run`, the last of which ends it: `r3.160` after the
@@ -149,6 +147,7 @@ impl Call {
             conn,
             started,
         } = self;
+        let heard = started.heard;
         let (commands, events) = stream::pair(ROOM, move |commands, events| {
             let far = Far {
                 who,
@@ -156,12 +155,17 @@ impl Call {
                 stream: started.stream,
                 runs: Runs::default(),
                 void_to: None,
-                inbound: Inbound::g711(),
+                inbound: match heard {
+                    Codec::Pcm(rate) => Inbound::pcm(rate),
+                    // A carrier sends nothing else.
+                    Codec::G711(_) | Codec::Opus => Inbound::g711(),
+                },
             };
             far.serve(conn, commands, events)
         });
         CarrierTransport {
             carrier,
+            heard,
             commands,
             events,
             bidden: false,
@@ -189,6 +193,9 @@ enum Command {
     Tone {
         payload: Bytes,
     },
+    Press {
+        key: Key,
+    },
     Clear {
         tag: OpTag,
     },
@@ -199,6 +206,8 @@ enum Command {
 #[derive(Debug)]
 pub struct CarrierTransport {
     carrier: Carrier,
+    /// How what the caller says is written.
+    heard: Codec,
     commands: Sender<Command>,
     events: Receiver<TransportEvent>,
     /// Whether the connection has been asked to end the call.
@@ -209,11 +218,10 @@ pub struct CarrierTransport {
 
 impl Transport for CarrierTransport {
     fn caps(&self) -> TransportCaps {
-        let codec = Codec::G711(self.carrier.law());
         TransportCaps {
             audio: Some(AudioCaps {
-                inbound: codec,
-                outbound: codec,
+                inbound: self.heard,
+                outbound: self.carrier.spoken(),
                 remote_buffer: RemoteBuffer {
                     clearable: true,
                     reports_played: true,
@@ -243,7 +251,7 @@ impl Transport for CarrierTransport {
         if self.over {
             return Ok(());
         }
-        let samples = RATE.samples_in(frame.length);
+        let samples = spoken_rate(self.carrier).samples_in(frame.length);
         self.commands.try_send(Command::Frame {
             tag: frame.tag,
             samples: u32::try_from(samples).unwrap_or(u32::MAX),
@@ -258,8 +266,12 @@ impl Transport for CarrierTransport {
         }
         match control {
             TransportControl::Clear { tag } => self.commands.try_send(Command::Clear { tag }),
-            // A key is a tone in the audio here, and is not asked for
-            // in any other way.
+            // A key is pressed by a message of the carrier's where it has
+            // one. Elsewhere it is a tone in the audio, and is not asked
+            // for in any other way.
+            TransportControl::Dtmf { key } if self.carrier.press(key).is_some() => {
+                self.commands.try_send(Command::Press { key })
+            }
             TransportControl::Dtmf { .. } => Ok(()),
         }
     }
@@ -406,6 +418,10 @@ impl Far {
                 let media = self.carrier.media(&self.stream, &payload);
                 conn.send_text(media).await
             }
+            Command::Press { key } => match self.carrier.press(key) {
+                Some(pressed) => conn.send_text(pressed).await,
+                None => Ok(()),
+            },
             Command::Clear { tag } => {
                 // A response of which nothing was sent has nothing to
                 // discard.
@@ -467,9 +483,14 @@ impl Far {
         let samples = sent.min(run.sent) as usize;
         Some(TransportEvent::Played {
             tag: run.tag,
-            played: RATE.length_of(samples),
+            played: spoken_rate(self.carrier).length_of(samples),
         })
     }
+}
+
+/// The rate of the audio a carrier plays to the caller.
+const fn spoken_rate(carrier: Carrier) -> Rate {
+    carrier.spoken().clock()
 }
 
 /// Whether the run `number` was begun after the run `other`. The

@@ -1,0 +1,6 @@
+{"event":"start","sequenceNumber":1,"start":{"callId":"6b3f7d6c-3c1e-4c8e-9f1a-2a6e0d8c1b11","streamId":"20170ada-f610-433b-8758-c02a2aab3662","accountId":"MAMADEUPACCOUNTID00","tracks":["inbound"],"mediaFormat":{"encoding":"audio/x-l16","sampleRate":16000}},"extra_headers":"ticket=777063315f6d6164657570"}
+{"event":"media","sequenceNumber":2,"streamId":"20170ada-f610-433b-8758-c02a2aab3662","media":{"track":"inbound","timestamp":"1705312200000","chunk":1,"payload":"AAABAAIAAwAEAA=="},"extra_headers":"ticket=777063315f6d6164657570"}
+{"event":"dtmf","sequenceNumber":3,"streamId":"20170ada-f610-433b-8758-c02a2aab3662","dtmf":{"track":"inbound","digit":"5","timestamp":"1705312250000"},"extra_headers":"ticket=777063315f6d6164657570"}
+{"event":"playedStream","sequenceNumber":4,"streamId":"20170ada-f610-433b-8758-c02a2aab3662","name":"r0.320"}
+{"event":"clearedAudio","sequenceNumber":5,"streamId":"20170ada-f610-433b-8758-c02a2aab3662"}
+{"event":"stop"}

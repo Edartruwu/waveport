@@ -36,6 +36,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
@@ -50,7 +51,9 @@ use waveport_assembly::Failure;
 use waveport_ports::journal::SessionId;
 use waveport_protocol::client::v1::ErrorCode;
 use waveport_protocol::control::v1::Problem;
-use waveport_transport_telephony_ws::{Answer, Asked, Call, Carrier, STARTS_WITHIN, Started};
+use waveport_transport_telephony_ws::{
+    Answer, Asked, AskedAbout, Call, Carrier, STARTS_WITHIN, Started,
+};
 
 use crate::config;
 use crate::daemon::{Shared, raised};
@@ -115,9 +118,12 @@ pub(crate) struct Telephony {
     /// at.
     authority: String,
     twilio: Option<Answering>,
+    telnyx: Option<Answering>,
+    plivo: Option<Answering>,
     calls: Mutex<Calls>,
-    /// Whether it has been said that a stream came unsigned.
-    said_unsigned: AtomicBool,
+    /// Whether it has been said that a stream of each carrier came
+    /// unsigned, in the order of [`Carrier::ALL`].
+    said_unsigned: [AtomicBool; Carrier::ALL.len()],
 }
 
 impl Telephony {
@@ -139,31 +145,61 @@ impl Telephony {
         let (Some(authority), true) = (config.authority(), config.answers()) else {
             return Ok(None);
         };
+        // A token, in the variable that a carrier's settings name.
+        let token = |carrier: &str, name: &str| {
+            let token = read(name).unwrap_or_default();
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(Failure(format!(
+                    "the environment variable {name} holds no auth token, and \
+                     `telephony.{carrier}.token_env` names it"
+                )));
+            }
+            Ok(Secret::new(token))
+        };
         let twilio = match &config.twilio {
             None => None,
-            Some(twilio) => {
-                let name = &twilio.token_env;
-                let token = read(name).unwrap_or_default();
-                let token = token.trim();
-                if token.is_empty() {
-                    return Err(Failure(format!(
-                        "the environment variable {name} holds no auth token, and \
-                         `telephony.twilio.token_env` names it"
-                    )));
-                }
+            Some(twilio) => Some(Answering {
+                agent: twilio.agent.clone(),
+                secret: token("twilio", &twilio.token_env)?,
+                account: twilio.account.clone(),
+                signed_streams: twilio.signed_streams,
+            }),
+        };
+        let telnyx = match &config.telnyx {
+            None => None,
+            Some(telnyx) => {
+                // A public key, which is written in the settings as it is.
+                let key = Secret::new(telnyx.public_key.trim());
+                Carrier::Telnyx.takes(&key).map_err(|what| {
+                    Failure(format!("`telephony.telnyx.public_key` is not one: {what}"))
+                })?;
                 Some(Answering {
-                    agent: twilio.agent.clone(),
-                    secret: Secret::new(token),
-                    account: twilio.account.clone(),
-                    signed_streams: twilio.signed_streams,
+                    agent: telnyx.agent.clone(),
+                    secret: key,
+                    account: telnyx.account.clone(),
+                    signed_streams: telnyx.signed_streams,
                 })
             }
+        };
+        let plivo = match &config.plivo {
+            None => None,
+            Some(plivo) => Some(Answering {
+                agent: plivo.agent.clone(),
+                secret: token("plivo", &plivo.token_env)?,
+                // Plivo names no account where it asks: its signature
+                // says whose a call is.
+                account: None,
+                signed_streams: plivo.signed_streams,
+            }),
         };
         Ok(Some(Self {
             authority: authority.to_owned(),
             twilio,
+            telnyx,
+            plivo,
             calls: Mutex::default(),
-            said_unsigned: AtomicBool::new(false),
+            said_unsigned: Default::default(),
         }))
     }
 
@@ -195,6 +231,8 @@ impl Telephony {
     fn answering(&self, carrier: Carrier) -> Option<&Answering> {
         match carrier {
             Carrier::Twilio => self.twilio.as_ref(),
+            Carrier::Telnyx => self.telnyx.as_ref(),
+            Carrier::Plivo => self.plivo.as_ref(),
             // A carrier this daemon has not learnt to be told of.
             _ => None,
         }
@@ -225,7 +263,9 @@ impl Telephony {
     /// Says once, where the daemon runs, that a stream came whose
     /// request was not signed as its carrier signs.
     fn say_unsigned(&self, carrier: Carrier, why: &str) {
-        if !self.said_unsigned.swap(true, Ordering::Relaxed) {
+        let at = Carrier::ALL.iter().position(|known| *known == carrier);
+        let said = at.and_then(|at| self.said_unsigned.get(at));
+        if said.is_some_and(|said| !said.swap(true, Ordering::Relaxed)) {
             eprintln!(
                 "waveportd: a request for a stream of {carrier} was not signed as {carrier} \
                  signs: {why}. Such a stream is let in by its ticket alone, and \
@@ -296,16 +336,16 @@ impl Shared {
         Ok((carrier, telephony, answering))
     }
 
-    /// The answer to `carrier`, which asks about the call it names
-    /// `call`: a session is made for it, unless one was.
+    /// The answer to `carrier`, which asks about the call `about`: a
+    /// session is made for it, unless one was.
     fn answer(
         &self,
         carrier: Carrier,
         telephony: &Telephony,
         answering: &Answering,
-        call: &str,
+        about: AskedAbout<'_>,
     ) -> Result<Answer, Problem> {
-        let named = (carrier, call.to_owned());
+        let named = (carrier, about.call.to_owned());
         // Held until the call is remembered, so that a call that is
         // asked about twice at once is answered once.
         let mut calls = telephony.calls();
@@ -323,7 +363,7 @@ impl Shared {
         let made = self.create_for_a_call(&answering.agent)?;
         let stream = telephony.stream_of(carrier);
         let answer = carrier
-            .answer(&stream, &[(TICKET, made.client_token.as_str())])
+            .answer(&stream, about, &[(TICKET, made.client_token.as_str())])
             .map_err(|unanswerable| {
                 eprintln!("waveportd: a call could not be answered: {unanswerable}");
                 Problem::of(ErrorCode::Internal, "the call could not be answered")
@@ -406,6 +446,7 @@ pub(crate) async fn voice(
         headers: &headers,
         form: &fields,
         body: &body,
+        at: SystemTime::now(),
     };
     carrier
         .verify(&answering.secret, &signed)
@@ -421,7 +462,7 @@ pub(crate) async fn voice(
         )
         .into());
     }
-    let answer = daemon.answer(carrier, telephony, answering, about.call)?;
+    let answer = daemon.answer(carrier, telephony, answering, about)?;
     let mut response = (StatusCode::OK, answer.body).into_response();
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(answer.content_type));
@@ -453,6 +494,7 @@ pub(crate) async fn stream(
         headers: &headers,
         form: &[],
         body: &[],
+        at: SystemTime::now(),
     };
     if let Err(unverified) = carrier.verify(&answering.secret, &signed) {
         if answering.signed_streams {
@@ -495,7 +537,7 @@ async fn serve(daemon: Arc<Shared>, carrier: Carrier, upgraded: OnUpgrade) {
 mod tests {
 
     use waveport_ports::journal::SessionId;
-    use waveport_transport_telephony_ws::Carrier;
+    use waveport_transport_telephony_ws::{AskedAbout, Carrier};
 
     use super::{Answered, Calls, REMEMBERED, Telephony, decoded, form};
     use crate::config::Config;
@@ -530,7 +572,11 @@ mod tests {
     }
 
     fn answered(session: u128) -> Answered {
-        let answer = Carrier::Twilio.answer("wss://voice.example/stream", &[]);
+        let about = AskedAbout {
+            call: "CA1",
+            account: None,
+        };
+        let answer = Carrier::Twilio.answer("wss://voice.example/stream", about, &[]);
         Answered {
             session: SessionId(session),
             answer: answer.unwrap(),

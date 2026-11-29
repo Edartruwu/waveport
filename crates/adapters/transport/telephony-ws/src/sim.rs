@@ -18,7 +18,7 @@
 //!
 //! Around the stream it does the two things a carrier does first:
 //! [`Ringing::form`] is what the carrier posts when it asks what to do
-//! with a call, to be signed with [`Carrier::sign`], and
+//! with a call, to be signed with [`Carrier::signed`], and
 //! [`Answered::read`] is what it makes of the answer.
 
 use std::collections::VecDeque;
@@ -28,11 +28,36 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
+use waveport_adapter_kit::secret::Secret;
 use waveport_adapter_kit::ws::{WsConn, WsMessage, WsRequest};
 use waveport_domain::event::Key;
+use waveport_ports::audio::Codec;
 use waveport_ports::error::PortError;
 
-use crate::Carrier;
+use crate::{Carrier, telnyx};
+
+/// A key pair for Telnyx, made up for tests: the seed it signs with, and
+/// the public key a server checks with, both in base64.
+#[must_use]
+pub fn telnyx_keys() -> (Secret, Secret) {
+    let seed = [0x5a_u8; 32];
+    let public = telnyx::public_of(&seed).unwrap_or_default();
+    (Secret::new(STANDARD.encode(seed)), Secret::new(public))
+}
+
+/// How many bytes a sample of `codec` takes.
+const fn width(codec: Codec) -> usize {
+    match codec {
+        Codec::Pcm(_) => 2,
+        Codec::G711(_) | Codec::Opus => 1,
+    }
+}
+
+/// How the caller's audio is written on a stream of the stand-in's.
+const fn heard(carrier: Carrier) -> Codec {
+    // Each says what it was asked to: the same as what it plays.
+    carrier.spoken()
+}
 
 /// A call that a carrier has taken and asks about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,8 +92,8 @@ impl Ringing {
     /// with the call, in the order it happens to write them.
     #[must_use]
     pub fn form(&self, carrier: Carrier) -> Vec<(String, String)> {
-        match carrier {
-            Carrier::Twilio => [
+        let fields: &[(&str, &str)] = match carrier {
+            Carrier::Twilio => &[
                 ("Called", self.to.as_str()),
                 ("To", self.to.as_str()),
                 ("CallStatus", "ringing"),
@@ -78,10 +103,34 @@ impl Ringing {
                 ("ApiVersion", "2010-04-01"),
                 ("Caller", self.from.as_str()),
                 ("CallSid", self.call.as_str()),
-            ]
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .to_vec(),
-        }
+            ],
+            // What TeXML always sends, its documentation says.
+            Carrier::Telnyx => &[
+                ("AccountSid", self.account.as_str()),
+                ("CallSid", self.call.as_str()),
+                ("CallSidLegacy", self.call.as_str()),
+                ("CallerId", self.from.as_str()),
+                ("CallingPartyType", "pstn"),
+                ("From", self.from.as_str()),
+                ("FromSipUri", "sip:+15550100@sip.example"),
+                ("To", self.to.as_str()),
+                ("ToSipUri", "sip:+15550101@sip.example"),
+                ("ConnectionId", "1234567890123456789"),
+                ("CallStatus", "ringing"),
+            ],
+            Carrier::Plivo => &[
+                ("CallUUID", self.call.as_str()),
+                ("From", self.from.as_str()),
+                ("To", self.to.as_str()),
+                ("CallStatus", "ringing"),
+                ("Direction", "inbound"),
+                ("Event", "StartApp"),
+            ],
+        };
+        fields
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
     }
 }
 
@@ -101,13 +150,25 @@ impl Answered {
     #[must_use]
     pub fn read(carrier: Carrier, document: &str) -> Option<Self> {
         match carrier {
-            Carrier::Twilio => {
+            Carrier::Twilio | Carrier::Telnyx => {
                 let (_, connect) = document.split_once("<Connect>")?;
                 let (connect, _) = connect.split_once("</Connect>")?;
                 let (_, stream) = connect.split_once("<Stream")?;
                 let (opening, inside) = stream.split_once('>')?;
                 let (inside, _) = inside.split_once("</Stream>")?;
                 let url = attribute(opening, "url")?;
+                // Telnyx plays only what a stream that is bidirectional
+                // asks for, and connects again by itself unless told not
+                // to: which a session would take for another call.
+                let asks =
+                    |name: &str, value: &str| attribute(opening, name).as_deref() == Some(value);
+                let plays = asks("bidirectionalMode", "rtp")
+                    && asks("bidirectionalCodec", "L16")
+                    && asks("bidirectionalSamplingRate", "16000")
+                    && asks("enableReconnect", "false");
+                if carrier == Carrier::Telnyx && !plays {
+                    return None;
+                }
                 let mut parameters = Vec::new();
                 for parameter in inside.split("<Parameter").skip(1) {
                     let (opening, _) = parameter.split_once('>')?;
@@ -115,6 +176,33 @@ impl Answered {
                 }
                 Some(Self {
                     stream: url,
+                    parameters,
+                })
+            }
+            Carrier::Plivo => {
+                let (_, stream) = document.split_once("<Stream")?;
+                let (opening, inside) = stream.split_once('>')?;
+                let (url, _) = inside.split_once("</Stream>")?;
+                let asks =
+                    |name: &str, value: &str| attribute(opening, name).as_deref() == Some(value);
+                let plays = asks("bidirectional", "true")
+                    && asks("keepCallAlive", "true")
+                    && asks("contentType", "audio/x-l16;rate=16000");
+                if !plays {
+                    return None;
+                }
+                // What the stream is to say, as Plivo carries it.
+                let extra = attribute(opening, "extraHeaders").unwrap_or_default();
+                let parameters = extra
+                    .split(';')
+                    .filter(|pair| !pair.is_empty())
+                    .map(|pair| {
+                        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                        (name.to_owned(), value.to_owned())
+                    })
+                    .collect();
+                Some(Self {
+                    stream: unescaped(url.trim())?,
                     parameters,
                 })
             }
@@ -170,6 +258,8 @@ pub enum Sent {
     Mark(String),
     /// What is held and was not played is to be discarded.
     Clear,
+    /// Keys to be pressed for the caller.
+    Keys(String),
 }
 
 /// What a server may send on a stream of Twilio's. A field that the
@@ -205,6 +295,47 @@ struct MarkTo {
     name: String,
 }
 
+/// What a server may send on a stream of Telnyx's.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
+enum ToTelnyx {
+    Media { media: MediaTo },
+    Mark { mark: MarkTo },
+    Clear {},
+}
+
+/// What a server may send on a stream of Plivo's.
+#[derive(Deserialize)]
+#[serde(tag = "event", deny_unknown_fields)]
+enum ToPlivo {
+    #[serde(rename = "playAudio")]
+    Play { media: PlayTo },
+    #[serde(rename = "checkpoint")]
+    Checkpoint {
+        #[serde(rename = "streamId")]
+        stream: String,
+        name: String,
+    },
+    #[serde(rename = "clearAudio")]
+    Clear {
+        #[serde(rename = "streamId")]
+        stream: String,
+    },
+    #[serde(rename = "sendDTMF")]
+    Press { dtmf: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PlayTo {
+    content_type: String,
+    sample_rate: u32,
+    payload: String,
+}
+
+/// The least audio a message to Telnyx holds: 20 ms at 16 kHz.
+const TELNYX_LEAST: usize = 640;
+
 /// What the stand-in holds and has not played.
 #[derive(Debug)]
 enum Held {
@@ -219,6 +350,12 @@ pub struct Sim {
     /// The connection, until either end closes it.
     conn: Option<WsConn>,
     ringing: Ringing,
+    /// How many bytes a sample of what the caller says takes, and of
+    /// what the caller is played.
+    widths: (usize, usize),
+    /// What the stream was given to say, as Plivo says it again with
+    /// every message.
+    extra: String,
     /// The number of the next message.
     sequence: u64,
     /// The number of the next piece of the caller's audio.
@@ -259,6 +396,8 @@ impl Sim {
             carrier,
             conn: Some(conn),
             ringing,
+            widths: (width(heard(carrier)), width(carrier.spoken())),
+            extra: String::new(),
             sequence: 1,
             chunk: 1,
             said: 0,
@@ -320,9 +459,14 @@ impl Sim {
     }
 
     fn numbered(&mut self) -> String {
+        self.number().to_string()
+    }
+
+    /// The number of the next message, as Plivo writes it.
+    const fn number(&mut self) -> u64 {
         let number = self.sequence;
         self.sequence += 1;
-        number.to_string()
+        number
     }
 
     /// Says that the stream is there, and that the audio of the call
@@ -332,26 +476,67 @@ impl Sim {
     ///
     /// The connection is gone.
     pub async fn begins(&mut self, parameters: &[(String, String)]) -> Result<(), PortError> {
-        let Carrier::Twilio = self.carrier;
-        let hello = json!({"event": "connected", "protocol": "Call", "version": "1.0.0"});
-        self.tells(hello.to_string()).await?;
-        let parameters: serde_json::Map<String, serde_json::Value> = parameters
+        let named: serde_json::Map<String, serde_json::Value> = parameters
             .iter()
             .map(|(name, value)| (name.clone(), json!(value)))
             .collect();
-        let start = json!({
-            "event": "start",
-            "sequenceNumber": self.numbered(),
-            "start": {
-                "accountSid": self.ringing.account,
-                "streamSid": self.ringing.stream,
-                "callSid": self.ringing.call,
-                "tracks": ["inbound"],
-                "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1},
-                "customParameters": parameters,
-            },
-            "streamSid": self.ringing.stream,
-        });
+        let start = match self.carrier {
+            Carrier::Twilio => {
+                let hello = json!({"event": "connected", "protocol": "Call", "version": "1.0.0"});
+                self.tells(hello.to_string()).await?;
+                json!({
+                    "event": "start",
+                    "sequenceNumber": self.numbered(),
+                    "start": {
+                        "accountSid": self.ringing.account,
+                        "streamSid": self.ringing.stream,
+                        "callSid": self.ringing.call,
+                        "tracks": ["inbound"],
+                        "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1},
+                        "customParameters": named,
+                    },
+                    "streamSid": self.ringing.stream,
+                })
+            }
+            Carrier::Telnyx => {
+                let hello = json!({"event": "connected", "version": "1.0.0"});
+                self.tells(hello.to_string()).await?;
+                json!({
+                    "event": "start",
+                    "sequence_number": self.numbered(),
+                    "start": {
+                        "user_id": "3e6f995f-85f7-4705-9741-53b116d28237",
+                        "call_control_id": format!("v3:{}", self.ringing.call),
+                        "call_session_id": "d2a2f9a6-1a1d-11ee-be7b-02420a0d7e68",
+                        "from": self.ringing.from,
+                        "to": self.ringing.to,
+                        "custom_parameters": named,
+                        "media_format": {"encoding": "L16", "sample_rate": 16000, "channels": 1},
+                    },
+                    "stream_id": self.ringing.stream,
+                })
+            }
+            Carrier::Plivo => {
+                // Plivo has no hello: the first message begins the call.
+                self.extra = parameters
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                json!({
+                    "event": "start",
+                    "sequenceNumber": self.number(),
+                    "start": {
+                        "callId": self.ringing.call,
+                        "streamId": self.ringing.stream,
+                        "accountId": self.ringing.account,
+                        "tracks": ["inbound"],
+                        "mediaFormat": {"encoding": "audio/x-l16", "sampleRate": 16000},
+                    },
+                    "extra_headers": self.extra,
+                })
+            }
+        };
         self.tells(start.to_string()).await
     }
 
@@ -361,23 +546,51 @@ impl Sim {
     ///
     /// The connection is gone.
     pub async fn says(&mut self, audio: &[u8]) -> Result<(), PortError> {
-        let Carrier::Twilio = self.carrier;
         let chunk = self.chunk;
         self.chunk += 1;
-        // Where it begins, in milliseconds since the stream did.
-        let at = self.said / 8;
-        self.said += audio.len() as u64;
-        let media = json!({
-            "event": "media",
-            "sequenceNumber": self.numbered(),
-            "media": {
-                "track": "inbound",
-                "chunk": chunk.to_string(),
-                "timestamp": at.to_string(),
-                "payload": STANDARD.encode(audio),
-            },
-            "streamSid": self.ringing.stream,
-        });
+        let samples = (audio.len() / self.widths.0) as u64;
+        let before = self.said;
+        self.said += samples;
+        let payload = STANDARD.encode(audio);
+        let media = match self.carrier {
+            Carrier::Twilio => json!({
+                "event": "media",
+                "sequenceNumber": self.numbered(),
+                "media": {
+                    "track": "inbound",
+                    "chunk": chunk.to_string(),
+                    // Where it begins, in milliseconds since the stream did.
+                    "timestamp": (before / 8).to_string(),
+                    "payload": payload,
+                },
+                "streamSid": self.ringing.stream,
+            }),
+            Carrier::Telnyx => json!({
+                "event": "media",
+                "sequence_number": self.numbered(),
+                "media": {
+                    "track": "inbound",
+                    "chunk": chunk.to_string(),
+                    // The timestamp of the audio, in samples.
+                    "timestamp": before.to_string(),
+                    "payload": payload,
+                },
+                "stream_id": self.ringing.stream,
+            }),
+            Carrier::Plivo => json!({
+                "event": "media",
+                "sequenceNumber": self.number(),
+                "streamId": self.ringing.stream,
+                "media": {
+                    "track": "inbound",
+                    // A time of day, in milliseconds.
+                    "timestamp": (1_705_312_200_000 + before / 16).to_string(),
+                    "chunk": chunk,
+                    "payload": payload,
+                },
+                "extra_headers": self.extra,
+            }),
+        };
         self.tells(media.to_string()).await
     }
 
@@ -387,13 +600,29 @@ impl Sim {
     ///
     /// The connection is gone.
     pub async fn presses(&mut self, key: Key) -> Result<(), PortError> {
-        let Carrier::Twilio = self.carrier;
-        let pressed = json!({
-            "event": "dtmf",
-            "streamSid": self.ringing.stream,
-            "sequenceNumber": self.numbered(),
-            "dtmf": {"track": "inbound", "digit": key.as_char().to_string()},
-        });
+        let digit = key.as_char().to_string();
+        let pressed = match self.carrier {
+            Carrier::Twilio => json!({
+                "event": "dtmf",
+                "streamSid": self.ringing.stream,
+                "sequenceNumber": self.numbered(),
+                "dtmf": {"track": "inbound", "digit": digit},
+            }),
+            Carrier::Telnyx => json!({
+                "event": "dtmf",
+                "stream_id": self.ringing.stream,
+                "occurred_at": "2026-11-29T08:54:19.698408Z",
+                "sequence_number": self.numbered(),
+                "dtmf": {"digit": digit},
+            }),
+            Carrier::Plivo => json!({
+                "event": "dtmf",
+                "sequenceNumber": self.number(),
+                "streamId": self.ringing.stream,
+                "dtmf": {"track": "inbound", "digit": digit, "timestamp": "1705312250000"},
+                "extra_headers": self.extra,
+            }),
+        };
         self.tells(pressed.to_string()).await
     }
 
@@ -404,13 +633,26 @@ impl Sim {
     ///
     /// The connection is gone.
     pub async fn echoes(&mut self, name: &str) -> Result<(), PortError> {
-        let Carrier::Twilio = self.carrier;
-        let mark = json!({
-            "event": "mark",
-            "sequenceNumber": self.numbered(),
-            "streamSid": self.ringing.stream,
-            "mark": {"name": name},
-        });
+        let mark = match self.carrier {
+            Carrier::Twilio => json!({
+                "event": "mark",
+                "sequenceNumber": self.numbered(),
+                "streamSid": self.ringing.stream,
+                "mark": {"name": name},
+            }),
+            Carrier::Telnyx => json!({
+                "event": "mark",
+                "sequence_number": self.numbered(),
+                "stream_id": self.ringing.stream,
+                "mark": {"name": name},
+            }),
+            Carrier::Plivo => json!({
+                "event": "playedStream",
+                "sequenceNumber": self.number(),
+                "streamId": self.ringing.stream,
+                "name": name,
+            }),
+        };
         self.tells(mark.to_string()).await
     }
 
@@ -493,6 +735,7 @@ impl Sim {
                         }
                     }
                 }
+                Sent::Keys(_) => {}
             }
             self.taken = Some(sent);
         }
@@ -501,33 +744,88 @@ impl Sim {
     /// What a message says, if it is one a carrier takes. One that is
     /// not is complained of.
     fn taken(&mut self, text: &str) -> Option<Sent> {
-        let Carrier::Twilio = self.carrier;
-        let (stream, sent) = match serde_json::from_str::<ToTwilio>(text) {
-            Ok(ToTwilio::Media { stream, media }) => {
-                let Ok(audio) = STANDARD.decode(media.payload) else {
-                    self.complaints
-                        .push("audio that is not written in base64".to_owned());
-                    return None;
-                };
-                (stream, Sent::Audio(Bytes::from(audio)))
-            }
-            Ok(ToTwilio::Mark { stream, mark }) => (stream, Sent::Mark(mark.name)),
-            Ok(ToTwilio::Clear { stream }) => (stream, Sent::Clear),
-            Err(error) => {
-                // What the parser says of it names the field, and holds
-                // nothing of the audio.
-                self.complaints
-                    .push(format!("a message a carrier does not take: {error}"));
+        let read = match self.carrier {
+            Carrier::Twilio => Self::taken_by_twilio(text),
+            Carrier::Telnyx => Self::taken_by_telnyx(text),
+            Carrier::Plivo => Self::taken_by_plivo(text),
+        };
+        let (stream, sent) = match read {
+            Ok(read) => read,
+            Err(complaint) => {
+                self.complaints.push(complaint);
                 return None;
             }
         };
-        if stream != self.ringing.stream {
+        if let Some(stream) = stream
+            && stream != self.ringing.stream
+        {
             self.complaints.push(format!(
                 "a message for the stream {stream}, which is not this one"
             ));
             return None;
         }
         Some(sent)
+    }
+
+    /// What a message says, and the stream it names, or what a carrier
+    /// would complain of it. What the parser says of one names the
+    /// field, and holds nothing of the audio.
+    fn taken_by_twilio(text: &str) -> Result<(Option<String>, Sent), String> {
+        let not_taken = |error| format!("a message a carrier does not take: {error}");
+        Ok(
+            match serde_json::from_str::<ToTwilio>(text).map_err(not_taken)? {
+                ToTwilio::Media { stream, media } => {
+                    (Some(stream), Sent::Audio(audio_of(&media.payload)?))
+                }
+                ToTwilio::Mark { stream, mark } => (Some(stream), Sent::Mark(mark.name)),
+                ToTwilio::Clear { stream } => (Some(stream), Sent::Clear),
+            },
+        )
+    }
+
+    fn taken_by_telnyx(text: &str) -> Result<(Option<String>, Sent), String> {
+        let not_taken = |error| format!("a message a carrier does not take: {error}");
+        Ok(
+            match serde_json::from_str::<ToTelnyx>(text).map_err(not_taken)? {
+                ToTelnyx::Media { media } => {
+                    let audio = audio_of(&media.payload)?;
+                    if audio.len() < TELNYX_LEAST {
+                        return Err(format!("audio of {} bytes, less than 20 ms", audio.len()));
+                    }
+                    (None, Sent::Audio(audio))
+                }
+                ToTelnyx::Mark { mark } => (None, Sent::Mark(mark.name)),
+                ToTelnyx::Clear {} => (None, Sent::Clear),
+            },
+        )
+    }
+
+    fn taken_by_plivo(text: &str) -> Result<(Option<String>, Sent), String> {
+        let not_taken = |error| format!("a message a carrier does not take: {error}");
+        Ok(
+            match serde_json::from_str::<ToPlivo>(text).map_err(not_taken)? {
+                ToPlivo::Play { media } => {
+                    // It is to be what the stream carries.
+                    if media.content_type != "audio/x-l16" || media.sample_rate != 16_000 {
+                        return Err(format!(
+                            "audio of {} at {} Hz on a stream of audio/x-l16 at 16000 Hz",
+                            media.content_type, media.sample_rate
+                        ));
+                    }
+                    (None, Sent::Audio(audio_of(&media.payload)?))
+                }
+                ToPlivo::Checkpoint { stream, name } => (Some(stream), Sent::Mark(name)),
+                ToPlivo::Clear { stream } => (Some(stream), Sent::Clear),
+                ToPlivo::Press { dtmf } => {
+                    let keys =
+                        !dtmf.is_empty() && dtmf.chars().all(|key| Key::from_char(key).is_some());
+                    if !keys {
+                        return Err(format!("keys that are not keys: {dtmf:?}"));
+                    }
+                    (None, Sent::Keys(dtmf))
+                }
+            },
+        )
     }
 
     /// The caller is played up to `samples` samples of what is held, and
@@ -537,8 +835,7 @@ impl Sim {
     ///
     /// The connection is gone, so a mark cannot be said back.
     pub async fn plays(&mut self, samples: usize) -> Result<Bytes, PortError> {
-        // A sample of a telephone's audio is a byte.
-        let mut left = samples;
+        let mut left = samples.saturating_mul(self.widths.1);
         let mut played = Vec::new();
         loop {
             match self.held.pop_front() {
@@ -565,13 +862,15 @@ impl Sim {
     /// How many samples it holds that the caller has not been played.
     #[must_use]
     pub fn holds(&self) -> usize {
-        self.held
+        let bytes: usize = self
+            .held
             .iter()
             .map(|held| match held {
                 Held::Audio(audio) => audio.len(),
                 Held::Mark(_) => 0,
             })
-            .sum()
+            .sum();
+        bytes / self.widths.1
     }
 
     /// What it was sent that a carrier warns of and does not take.
@@ -587,13 +886,23 @@ impl Sim {
     ///
     /// The connection is gone.
     pub async fn stops(&mut self) -> Result<(), PortError> {
-        let Carrier::Twilio = self.carrier;
-        let stop = json!({
-            "event": "stop",
-            "sequenceNumber": self.numbered(),
-            "stop": {"accountSid": self.ringing.account, "callSid": self.ringing.call},
-            "streamSid": self.ringing.stream,
-        });
+        let stop = match self.carrier {
+            Carrier::Twilio => json!({
+                "event": "stop",
+                "sequenceNumber": self.numbered(),
+                "stop": {"accountSid": self.ringing.account, "callSid": self.ringing.call},
+                "streamSid": self.ringing.stream,
+            }),
+            Carrier::Telnyx => json!({
+                "event": "stop",
+                "sequence_number": self.numbered(),
+                "stream_id": self.ringing.stream,
+                "stop": {"call_control_id": format!("v3:{}", self.ringing.call)},
+            }),
+            // The documentation shows none: this is what Plivo's own
+            // simulator of a carrier says.
+            Carrier::Plivo => json!({"event": "stop"}),
+        };
         self.tells(stop.to_string()).await
     }
 
@@ -617,6 +926,14 @@ impl Sim {
             conn.close().await;
         }
     }
+}
+
+/// Audio written in base64, or what a carrier would complain of it.
+fn audio_of(payload: &str) -> Result<Bytes, String> {
+    STANDARD
+        .decode(payload)
+        .map(Bytes::from)
+        .map_err(|_| "audio that is not written in base64".to_owned())
 }
 
 fn gone() -> PortError {
