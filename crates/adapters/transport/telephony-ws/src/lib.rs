@@ -213,6 +213,22 @@
 //! stream it left, so the transport says that its far end has left and
 //! never that the line dropped.
 //!
+//! # Placing a call
+//!
+//! [`Carrier::place`] asks a carrier's API to call a number
+//! ([`Carrier::placement`] says how, as each API's reference has it, read
+//! on 29 November 2026). Five of the six then ask the address they are
+//! given what to do with the call once it is answered, as for a call that
+//! comes in, so the same answer serves both. Exotel connects a call it
+//! places to the stream it is given straight away.
+//!
+//! **Keys are not pressed through the carriers' APIs.** Twilio's way is to
+//! give the call new instructions, which ends its stream; Exotel has
+//! none; Telnyx's is not written down for a call that TeXML drives, nor
+//! Vonage's for a call on a WebSocket; and jambonz's is one digit an HTTP
+//! request, which the call would wait on. A key is a tone in the audio,
+//! but for Plivo, which takes it on its stream.
+//!
 //! [`KeysOut::Tones`]: waveport_ports::transport::KeysOut::Tones
 
 use core::fmt;
@@ -228,6 +244,7 @@ use waveport_ports::transport::KeysOut;
 mod call;
 mod exotel;
 mod jambonz;
+mod place;
 mod plivo;
 pub mod sim;
 mod telnyx;
@@ -235,6 +252,7 @@ mod twilio;
 mod vonage;
 
 pub use crate::call::{Call, CarrierTransport, STARTS_WITHIN};
+pub use crate::place::{Api, AskedWith, Placed, Placement, Placing, Posted, Unplaceable};
 
 /// A carrier whose media streams are spoken here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

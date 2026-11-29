@@ -1297,3 +1297,341 @@ fn a_daemon_that_cannot_answer_the_calls_it_is_told_to_does_not_start() {
         assert!(!said.contains(TOKEN), "{said}");
     }
 }
+
+/// The made-up key of the telephony crate's tests, as the PEM Vonage's
+/// dashboard gives: it signs nothing anywhere.
+fn made_up_vonage_key() -> String {
+    use base64::Engine as _;
+    let hex: String = include_str!(
+        "../../../../crates/adapters/transport/telephony-ws/tests/fixtures/vonage/made_up_key.pkcs8.hex"
+    )
+    .split_whitespace()
+    .collect();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect();
+    let body = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|line| core::str::from_utf8(line).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    )
+}
+
+/// What `POST /v1/calls` is asked to place a call of Exotel's with.
+const EXOTEL_CALL: &str = r#"{"carrier":"exotel","to":"+15550101","from":"+15550100"}"#;
+
+/// Exotel is asked to place a call of `ringing`'s through `exotel`, a
+/// stand-in for its API, and connects it to the stream it is given, whose
+/// session is made first and whose ticket is in its address.
+async fn exotel_places_a_call_on_its_stream(
+    daemon: &Served,
+    exotel: &HttpServer,
+    ringing: Ringing,
+) {
+    // Exotel connects the call it places to the stream it is given, whose
+    // session is made first and whose ticket is in its address.
+    let placed = daemon.ask("POST", "/v1/calls", Some(EXOTEL_CALL)).await;
+    assert_eq!(placed.status, 201, "{placed:?} {}", daemon.errors());
+    let said = placed.json();
+    assert_eq!(said["call"].as_str(), Some(ringing.call.as_str()));
+    assert!(said["session"].is_string(), "{said}");
+    let seen = exotel.requests();
+    let asked = seen.first().unwrap();
+    assert!(
+        asked
+            .line
+            .starts_with("POST /v1/Accounts/ACmadeup/Calls/connect"),
+        "{}",
+        asked.line
+    );
+    let fields = form_of(&asked.body);
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(field("StreamType").as_deref(), Some("bidirectional"));
+    let stream = field("StreamUrl").unwrap();
+    let answered = Answered::read(
+        Carrier::Exotel,
+        &serde_json::json!({ "url": stream }).to_string(),
+    )
+    .unwrap();
+    let at = answered.stream.strip_prefix("wss://voice.example").unwrap();
+    let key = Secret::new(format!("made-up:{EXOTEL_PASSWORD}"));
+    let signed = signed_as(Carrier::Exotel, &key, &answered.stream, &[], &[]);
+    let signed: Vec<(&str, &str)> = signed
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let address = format!("ws://{}{at}", daemon.address);
+    let mut sim = Sim::connects(Carrier::Exotel, &address, &signed, ringing)
+        .await
+        .unwrap();
+    sim.begins(&answered.parameters).await.unwrap();
+    hears_the_agent(&mut sim, daemon).await;
+    sim.hangs_up().await.unwrap();
+}
+
+/// A daemon whose settings for Twilio say nothing of placing places
+/// nothing, and one whose stand-in for Twilio's API refuses is said to.
+async fn a_carrier_that_places_nothing_or_refuses_says_so(providers: &Providers) {
+    let asking = r#"{"carrier":"twilio","to":"+15550101","from":"+15550100"}"#;
+    let refusing = HttpServer::start(vec![HttpAnswer::status(
+        400,
+        r#"{"status":400,"message":"No to number is specified","code":21201}"#,
+    )])
+    .await;
+    let settings = format!(
+        "places = {{ api = \"{}\", account = \"ACmadeup\" }}\n",
+        refusing.url("")
+    );
+    let refused_by = Served::start(
+        &desk(),
+        &providers.config(&settings, ""),
+        &[(TOKEN_ENV, TOKEN)],
+    )
+    .await;
+    let refused = refused_by.ask("POST", "/v1/calls", Some(asking)).await;
+    assert_eq!(refused.status, 502, "{refused:?}");
+    assert!(
+        refused.body.contains("No to number is specified"),
+        "{refused:?}"
+    );
+    let unplaced = Served::start(&desk(), &providers.config("", ""), &[(TOKEN_ENV, TOKEN)]).await;
+    let nothing = unplaced.ask("POST", "/v1/calls", Some(asking)).await;
+    assert_eq!(
+        (nothing.status, nothing.code().as_str()),
+        (409, "out_of_place"),
+        "{nothing:?}"
+    );
+    // A call is placed for whoever holds a control key, where there is
+    // one.
+    let keyed = format!("{settings}[control]\nkey_env = [\"WAVEPORTD_KEY\"]\n");
+    let keyed = Served::start(
+        &desk(),
+        &providers.config(&keyed, ""),
+        &[
+            (TOKEN_ENV, TOKEN),
+            ("WAVEPORTD_KEY", "a-made-up-control-key-of-a-test"),
+        ],
+    )
+    .await;
+    let unkeyed = keyed.ask("POST", "/v1/calls", Some(asking)).await;
+    assert_eq!(unkeyed.status, 401, "{unkeyed:?}");
+
+    // What cannot be placed so keeps the daemon from starting: a carrier
+    // whose API is asked with a key of its own and names none, and one
+    // whose API is not told the account.
+    let telnyx = format!(
+        "[telephony.telnyx]\nagent = \"desk\"\npublic_key = \"{}\"\nplaces = {{ application = \"1\", account = \"a\" }}\n",
+        telnyx_keys().1.expose()
+    );
+    let (status, said) = refused_to_start(&providers.config("", &telnyx), &[(TOKEN_ENV, TOKEN)]);
+    assert!(!status.success());
+    assert!(said.contains("telephony.telnyx.places.key_env"), "{said}");
+    let accountless = "places = { api = \"http://127.0.0.1:9\" }\n";
+    let (status, said) =
+        refused_to_start(&providers.config(accountless, ""), &[(TOKEN_ENV, TOKEN)]);
+    assert!(!status.success());
+    assert!(
+        said.contains("telephony.twilio.places` cannot place a call"),
+        "{said}"
+    );
+}
+
+/// `daemon` is asked to place a call through each of five carriers, whose
+/// APIs `apis` stand in for: each is asked as its reference shows, and the
+/// call is placed.
+async fn five_carriers_place_calls(daemon: &Served, apis: [&HttpServer; 5]) {
+    let [twilio, telnyx, plivo, vonage, jambonz] = apis;
+    let asking =
+        |carrier: &str| format!(r#"{{"carrier":"{carrier}","to":"+15550101","from":"+15550100"}}"#);
+    for (carrier, server, line, call, request) in [
+        (
+            "twilio",
+            twilio,
+            "POST /2010-04-01/Accounts/ACmadeup/Calls.json",
+            Some("CAplaced"),
+            None,
+        ),
+        (
+            "telnyx",
+            telnyx,
+            "POST /v2/texml/Accounts/ACmadeup/Calls",
+            None,
+            None,
+        ),
+        (
+            "plivo",
+            plivo,
+            "POST /v1/Account/ACmadeup/Call/",
+            None,
+            Some("9834029e"),
+        ),
+        ("vonage", vonage, "POST /v1/calls", Some("63f61863"), None),
+        (
+            "jambonz",
+            jambonz,
+            "POST /v1/Accounts/ACmadeup/Calls",
+            Some("2531329f"),
+            None,
+        ),
+    ] {
+        let placed = daemon
+            .ask("POST", "/v1/calls", Some(&asking(carrier)))
+            .await;
+        assert_eq!(
+            placed.status,
+            201,
+            "{carrier}: {placed:?} {}",
+            daemon.errors()
+        );
+        let said = placed.json();
+        assert_eq!(said["call"].as_str(), call, "{carrier}: {said}");
+        assert_eq!(said["request"].as_str(), request, "{carrier}: {said}");
+        let seen = server.requests();
+        let [asked] = seen.as_slice() else {
+            panic!("{carrier}: the API was asked once: {seen:?}");
+        };
+        assert!(asked.line.starts_with(line), "{carrier}: {}", asked.line);
+        let authorization = asked.header("authorization").unwrap_or_default();
+        assert!(
+            authorization.starts_with("Basic ") || authorization.starts_with("Bearer "),
+            "{carrier}"
+        );
+        // What the carrier is to ask when the call is answered is the
+        // daemon's voice address: jambonz is told which application the
+        // call is of, whose call webhook that is.
+        let answer = format!("voice.example/v1/telephony/{carrier}/voice");
+        let answer_written = answer.replace('/', "%2F");
+        let expected = if carrier == "jambonz" {
+            "made-up-application".to_owned()
+        } else {
+            answer.clone()
+        };
+        assert!(
+            asked.body.contains(&expected) || asked.body.contains(&answer_written),
+            "{carrier}: {}",
+            asked.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn calls_are_placed_through_each_carrier_s_api() {
+    // A stand-in for each carrier's API, which answers as its reference
+    // shows, and Exotel's call is the one the stand-in for Exotel brings.
+    let ringing = Ringing::made_up(40);
+    let api = |body: &str, status: u16| HttpServer::start(vec![HttpAnswer::status(status, body)]);
+    let twilio = api(r#"{"sid":"CAplaced","status":"queued"}"#, 201).await;
+    let telnyx = api(
+        r#"{"from":"+15550100","to":"+15550101","status":"queued"}"#,
+        200,
+    )
+    .await;
+    let plivo = api(
+        r#"{"message":"call fired","request_uuid":"9834029e","api_id":"a"}"#,
+        201,
+    )
+    .await;
+    let vonage = api(r#"{"uuid":"63f61863","status":"started"}"#, 201).await;
+    let exotel = api(
+        &format!(
+            r#"{{"Call":{{"Sid":"{}","Status":"in-progress"}}}}"#,
+            ringing.call
+        ),
+        200,
+    )
+    .await;
+    let jambonz = api(r#"{"sid":"2531329f"}"#, 201).await;
+    let (_, public) = telnyx_keys();
+    let providers = Providers::start(&[Rate::Hz16000], 0).await;
+    let settings_of = |server: &HttpServer, rest: &str| {
+        format!(
+            "places = {{ api = \"{}\", account = \"ACmadeup\"{rest} }}\n",
+            server.url("")
+        )
+    };
+    let more = format!(
+        "{}\
+         [telephony.telnyx]\nagent = \"desk\"\npublic_key = \"{}\"\n{}\
+         [telephony.plivo]\nagent = \"desk\"\ntoken_env = \"{PLIVO_TOKEN_ENV}\"\n{}\
+         [telephony.vonage]\nagent = \"desk\"\nsecret_env = \"{VONAGE_SECRET_ENV}\"\n{}\
+         [telephony.exotel]\nagent = \"desk\"\nusername = \"made-up\"\npassword_env = \"{EXOTEL_PASSWORD_ENV}\"\n{}\
+         [telephony.jambonz]\nagent = \"desk\"\nsecret_env = \"{JAMBONZ_SECRET_ENV}\"\n{}",
+        settings_of(&twilio, ""),
+        public.expose(),
+        settings_of(
+            &telnyx,
+            ", key_env = \"A_TELNYX_KEY\", application = \"1234\""
+        ),
+        settings_of(&plivo, ""),
+        settings_of(
+            &vonage,
+            ", key_env = \"A_VONAGE_KEY\", application = \"made-up-application\""
+        ),
+        settings_of(
+            &exotel,
+            ", user = \"made-up-key\", key_env = \"AN_EXOTEL_TOKEN\""
+        ),
+        settings_of(
+            &jambonz,
+            ", key_env = \"A_JAMBONZ_KEY\", application = \"made-up-application\""
+        ),
+    );
+    let vonage_key = made_up_vonage_key();
+    let daemon = Served::start(
+        &desk(),
+        &providers.config("", &more),
+        &[
+            (TOKEN_ENV, TOKEN),
+            (PLIVO_TOKEN_ENV, PLIVO_TOKEN),
+            (VONAGE_SECRET_ENV, VONAGE_SECRET),
+            (EXOTEL_PASSWORD_ENV, EXOTEL_PASSWORD),
+            (JAMBONZ_SECRET_ENV, JAMBONZ_SECRET),
+            ("A_TELNYX_KEY", "a-made-up-api-key"),
+            ("A_VONAGE_KEY", vonage_key.as_str()),
+            ("AN_EXOTEL_TOKEN", "a-made-up-api-token"),
+            ("A_JAMBONZ_KEY", "a-made-up-api-key"),
+        ],
+    )
+    .await;
+    five_carriers_place_calls(&daemon, [&twilio, &telnyx, &plivo, &vonage, &jambonz]).await;
+    exotel_places_a_call_on_its_stream(&daemon, &exotel, ringing).await;
+    a_carrier_that_places_nothing_or_refuses_says_so(&providers).await;
+}
+
+/// The fields of a form, decoded.
+fn form_of(body: &str) -> Vec<(String, String)> {
+    let decoded = |text: &str| {
+        let text = text.replace('+', " ");
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%' {
+                out.push(u8::from_str_radix(&text[at + 1..at + 3], 16).unwrap());
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    };
+    body.split('&')
+        .filter(|field| !field.is_empty())
+        .map(|field| {
+            let (name, value) = field.split_once('=').unwrap_or((field, ""));
+            (decoded(name), decoded(value))
+        })
+        .collect()
+}
