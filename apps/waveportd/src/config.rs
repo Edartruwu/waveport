@@ -174,6 +174,10 @@ pub struct Twilio {
     /// request for a stream is not written down in full.
     #[serde(default)]
     pub signed_streams: bool,
+    /// How the daemon places calls through the carrier's API. Left out,
+    /// it places none.
+    #[serde(default)]
+    pub places: Option<Places>,
 }
 
 /// The calls that Telnyx brings, from a TeXML application whose voice
@@ -200,6 +204,10 @@ pub struct Telnyx {
     /// against Telnyx.
     #[serde(default)]
     pub signed_streams: bool,
+    /// How the daemon places calls through the carrier's API. Left out,
+    /// it places none.
+    #[serde(default)]
+    pub places: Option<Places>,
 }
 
 /// The calls that Plivo brings, to an application whose answer address
@@ -222,6 +230,10 @@ pub struct Plivo {
     /// 23 November 2026.
     #[serde(default)]
     pub signed_streams: bool,
+    /// How the daemon places calls through the carrier's API. Left out,
+    /// it places none.
+    #[serde(default)]
+    pub places: Option<Places>,
 }
 
 /// The calls that Vonage brings, to an application whose answer address
@@ -240,6 +252,10 @@ pub struct Vonage {
     /// said once where the daemon runs.
     #[serde(default)]
     pub signed_streams: bool,
+    /// How the daemon places calls through the carrier's API. Left out,
+    /// it places none.
+    #[serde(default)]
+    pub places: Option<Places>,
 }
 
 /// The calls that Exotel brings, from a Voicebot applet whose URL is the
@@ -261,6 +277,10 @@ pub struct Exotel {
     /// is said once where the daemon runs.
     #[serde(default)]
     pub signed_streams: bool,
+    /// How the daemon places calls through the carrier's API. Left out,
+    /// it places none.
+    #[serde(default)]
+    pub places: Option<Places>,
 }
 
 /// The calls that jambonz brings, to an application whose call webhook is
@@ -283,6 +303,46 @@ pub struct Jambonz {
     /// that is said once where the daemon runs.
     #[serde(default)]
     pub signed_streams: bool,
+    /// How the daemon places calls through the carrier's API. Left out,
+    /// it places none.
+    #[serde(default)]
+    pub places: Option<Places>,
+}
+
+/// How the daemon places calls through a carrier's API, which
+/// `POST /v1/calls` asks it to.
+///
+/// ```toml
+/// [telephony.twilio.places]
+/// account = "AC…"          # the Account SID; asked with the token above
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Places {
+    /// Where the carrier's API is: `https://…`. Left out, the carrier's
+    /// own; another is for a region of the carrier's, or a test.
+    #[serde(default)]
+    pub api: Option<String>,
+    /// The account, as the API names it in its addresses: Twilio's
+    /// Account SID, Telnyx's account, Plivo's Auth ID, Exotel's SID,
+    /// jambonz's account. Vonage needs none.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// The name the API is asked with, where it is asked with a name and
+    /// a password: an API key of Twilio's, Exotel's API key. Left out,
+    /// the account.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// The name of the environment variable that holds what the API is
+    /// asked with: Telnyx's and jambonz's API key, Exotel's API token,
+    /// Vonage's private key in PEM. Left out for Twilio and Plivo, the
+    /// auth token above.
+    #[serde(default)]
+    pub key_env: Option<String>,
+    /// The application a call is of: Telnyx's TeXML application,
+    /// Vonage's application, jambonz's application.
+    #[serde(default)]
+    pub application: Option<String>,
 }
 
 /// A carrier whose calls are answered: its name, the agent that answers,

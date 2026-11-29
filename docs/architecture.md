@@ -714,7 +714,9 @@ It is held against the stock client: `@pipecat-ai/client-js` with its `SmallWebR
 
 The far end in the daemon's tests is the client the transport has for itself, which makes whole calls with it over datagrams and over a connection, and the `waveport` command makes them with a script for a caller. A browser makes them from the daemon's page (section 8.8). Nothing limits how often a far end has its checks begin anew, or how many offers one address makes: that is for whatever stands before the daemon.
 
-**Not there yet:** keys that Telnyx, Vonage and jambonz press through their APIs, calls that are placed, the gRPC API, and quotas. The daemon serves HTTP/1.1 without TLS, and is to stand behind something that ends TLS when it listens beyond one machine.
+**Calls that are placed.** `POST /v1/calls`, with a control key, asks a carrier's API to call a number (`[telephony.<carrier>.places]` says where its API is and what it is asked with). Five carriers then ask the daemon's voice address what to do with the call once it is answered, as for one that comes in, and are answered as such a call is. Exotel connects the call to the stream it is given straight away, so the daemon makes the session and the ticket for the stream first, and remembers the call by the name Exotel answers with. A carrier that refuses is answered 502 with what it said, and one whose settings say nothing of placing 409.
+
+**Not there yet:** keys pressed through the carriers' APIs, which the telephony crate says why not, the gRPC API, and quotas. The daemon serves HTTP/1.1 without TLS, and is to stand behind something that ends TLS when it listens beyond one machine.
 
 ### 8.8 The JavaScript client
 

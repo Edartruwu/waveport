@@ -45,6 +45,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use waveport_adapter_kit::http::{HttpClient, HttpSettings};
 use waveport_adapter_kit::secret::Secret;
 use waveport_adapter_kit::ws::{self, WsConn};
 use waveport_assembly::Failure;
@@ -52,12 +53,12 @@ use waveport_ports::journal::SessionId;
 use waveport_protocol::client::v1::ErrorCode;
 use waveport_protocol::control::v1::Problem;
 use waveport_transport_telephony_ws::{
-    Answer, Asked, AskedAbout, Call, Carrier, Posts, STARTS_WITHIN, Started,
+    Answer, Api, Asked, AskedAbout, Call, Carrier, Placing, Posts, STARTS_WITHIN, Started,
 };
 
 use crate::config;
 use crate::daemon::{Shared, raised};
-use crate::http::{Refused, problem, said};
+use crate::http::{self, Refused, problem, said};
 use crate::line;
 
 /// What the answer to a call gives its stream to say, by name: the
@@ -69,6 +70,7 @@ const TICKET: &str = "ticket";
 pub(crate) const REMEMBERED: usize = 16_384;
 
 /// What answers the calls of one carrier.
+#[derive(Clone)]
 pub(crate) struct Answering {
     /// The agent that answers, by its name.
     agent: String,
@@ -78,6 +80,8 @@ pub(crate) struct Answering {
     account: Option<String>,
     /// Whether a stream whose request is not signed is turned away.
     signed_streams: bool,
+    /// How calls are placed through the carrier's API, if they are.
+    places: Option<Api>,
 }
 
 /// A call that was answered.
@@ -117,6 +121,8 @@ pub(crate) struct Telephony {
     /// What follows `https://` in the address carriers reach the daemon
     /// at.
     authority: String,
+    /// What asks the carriers' APIs to place calls.
+    http: HttpClient,
     twilio: Option<Answering>,
     telnyx: Option<Answering>,
     plivo: Option<Answering>,
@@ -148,92 +154,54 @@ impl Telephony {
         let (Some(authority), true) = (config.authority(), config.answers()) else {
             return Ok(None);
         };
-        // A token, in the variable that a carrier's settings name.
-        let token = |carrier: &str, name: &str| {
-            let token = read(name).unwrap_or_default();
-            let token = token.trim();
-            if token.is_empty() {
-                return Err(Failure(format!(
-                    "the environment variable {name} holds no auth token or secret, and \
-                     `telephony.{carrier}` names it"
-                )));
-            }
-            Ok(Secret::new(token))
-        };
-        let twilio = match &config.twilio {
-            None => None,
-            Some(twilio) => Some(Answering {
-                agent: twilio.agent.clone(),
-                secret: token("twilio", &twilio.token_env)?,
-                account: twilio.account.clone(),
-                signed_streams: twilio.signed_streams,
-            }),
-        };
-        let telnyx = match &config.telnyx {
-            None => None,
-            Some(telnyx) => {
-                // A public key, which is written in the settings as it is.
-                let key = Secret::new(telnyx.public_key.trim());
-                Carrier::Telnyx.takes(&key).map_err(|what| {
-                    Failure(format!("`telephony.telnyx.public_key` is not one: {what}"))
-                })?;
-                Some(Answering {
-                    agent: telnyx.agent.clone(),
-                    secret: key,
-                    account: telnyx.account.clone(),
-                    signed_streams: telnyx.signed_streams,
-                })
-            }
-        };
-        let vonage = match &config.vonage {
-            None => None,
-            Some(vonage) => Some(Answering {
-                agent: vonage.agent.clone(),
-                secret: token("vonage", &vonage.secret_env)?,
-                // Vonage names no account where it asks: its signature
-                // says whose a call is.
-                account: None,
-                signed_streams: vonage.signed_streams,
-            }),
-        };
-        let exotel = match &config.exotel {
-            None => None,
-            Some(exotel) => {
-                let password = token("exotel", &exotel.password_env)?;
-                let key = Secret::new(format!("{}:{}", exotel.username, password.expose()));
-                Carrier::Exotel.takes(&key).map_err(|what| {
-                    Failure(format!("`telephony.exotel` is not asked for so: {what}"))
-                })?;
-                Some(Answering {
-                    agent: exotel.agent.clone(),
-                    secret: key,
-                    account: None,
-                    signed_streams: exotel.signed_streams,
-                })
-            }
-        };
-        let jambonz = match &config.jambonz {
-            None => None,
-            Some(jambonz) => Some(Answering {
-                agent: jambonz.agent.clone(),
-                secret: token("jambonz", &jambonz.secret_env)?,
-                account: jambonz.account.clone(),
-                signed_streams: jambonz.signed_streams,
-            }),
-        };
-        let plivo = match &config.plivo {
-            None => None,
-            Some(plivo) => Some(Answering {
-                agent: plivo.agent.clone(),
-                secret: token("plivo", &plivo.token_env)?,
-                // Plivo names no account where it asks: its signature
-                // says whose a call is.
-                account: None,
-                signed_streams: plivo.signed_streams,
-            }),
-        };
+        let [twilio, telnyx, plivo, vonage, exotel, jambonz] = answerings(config, &read)?;
+        let twilio = placing(
+            twilio,
+            Carrier::Twilio,
+            config.twilio.as_ref().and_then(|set| set.places.as_ref()),
+            true,
+            &read,
+        )?;
+        let plivo = placing(
+            plivo,
+            Carrier::Plivo,
+            config.plivo.as_ref().and_then(|set| set.places.as_ref()),
+            true,
+            &read,
+        )?;
+        let telnyx = placing(
+            telnyx,
+            Carrier::Telnyx,
+            config.telnyx.as_ref().and_then(|set| set.places.as_ref()),
+            false,
+            &read,
+        )?;
+        let vonage = placing(
+            vonage,
+            Carrier::Vonage,
+            config.vonage.as_ref().and_then(|set| set.places.as_ref()),
+            false,
+            &read,
+        )?;
+        let exotel = placing(
+            exotel,
+            Carrier::Exotel,
+            config.exotel.as_ref().and_then(|set| set.places.as_ref()),
+            false,
+            &read,
+        )?;
+        let jambonz = placing(
+            jambonz,
+            Carrier::Jambonz,
+            config.jambonz.as_ref().and_then(|set| set.places.as_ref()),
+            false,
+            &read,
+        )?;
+        let http = HttpClient::new(HttpSettings::default())
+            .map_err(|error| Failure(format!("no client for the carriers' APIs: {error}")))?;
         Ok(Some(Self {
             authority: authority.to_owned(),
+            http,
             twilio,
             telnyx,
             plivo,
@@ -318,6 +286,163 @@ impl Telephony {
             );
         }
     }
+}
+
+/// What answers the calls of each carrier, as `config` says, with the
+/// variables as `read` reads them.
+fn answerings(
+    config: &config::Telephony,
+    read: &impl Fn(&str) -> Option<String>,
+) -> Result<[Option<Answering>; 6], Failure> {
+    let token = |carrier: &str, name: &str| token_in(read, carrier, name);
+    let twilio = match &config.twilio {
+        None => None,
+        Some(twilio) => Some(Answering {
+            agent: twilio.agent.clone(),
+            secret: token("twilio", &twilio.token_env)?,
+            account: twilio.account.clone(),
+            signed_streams: twilio.signed_streams,
+            places: None,
+        }),
+    };
+    let telnyx = match &config.telnyx {
+        None => None,
+        Some(telnyx) => {
+            // A public key, which is written in the settings as it is.
+            let key = Secret::new(telnyx.public_key.trim());
+            Carrier::Telnyx.takes(&key).map_err(|what| {
+                Failure(format!("`telephony.telnyx.public_key` is not one: {what}"))
+            })?;
+            Some(Answering {
+                agent: telnyx.agent.clone(),
+                secret: key,
+                account: telnyx.account.clone(),
+                signed_streams: telnyx.signed_streams,
+                places: None,
+            })
+        }
+    };
+    let vonage = match &config.vonage {
+        None => None,
+        Some(vonage) => Some(Answering {
+            agent: vonage.agent.clone(),
+            secret: token("vonage", &vonage.secret_env)?,
+            // Vonage names no account where it asks: its signature
+            // says whose a call is.
+            account: None,
+            signed_streams: vonage.signed_streams,
+            places: None,
+        }),
+    };
+    let exotel = match &config.exotel {
+        None => None,
+        Some(exotel) => {
+            let password = token("exotel", &exotel.password_env)?;
+            let key = Secret::new(format!("{}:{}", exotel.username, password.expose()));
+            Carrier::Exotel.takes(&key).map_err(|what| {
+                Failure(format!("`telephony.exotel` is not asked for so: {what}"))
+            })?;
+            Some(Answering {
+                agent: exotel.agent.clone(),
+                secret: key,
+                account: None,
+                signed_streams: exotel.signed_streams,
+                places: None,
+            })
+        }
+    };
+    let jambonz = match &config.jambonz {
+        None => None,
+        Some(jambonz) => Some(Answering {
+            agent: jambonz.agent.clone(),
+            secret: token("jambonz", &jambonz.secret_env)?,
+            account: jambonz.account.clone(),
+            signed_streams: jambonz.signed_streams,
+            places: None,
+        }),
+    };
+    let plivo = match &config.plivo {
+        None => None,
+        Some(plivo) => Some(Answering {
+            agent: plivo.agent.clone(),
+            secret: token("plivo", &plivo.token_env)?,
+            // Plivo names no account where it asks: its signature
+            // says whose a call is.
+            account: None,
+            signed_streams: plivo.signed_streams,
+            places: None,
+        }),
+    };
+    Ok([twilio, telnyx, plivo, vonage, exotel, jambonz])
+}
+
+/// A token, in the variable `name` that the settings of `carrier` name,
+/// as `read` reads it.
+fn token_in(
+    read: &impl Fn(&str) -> Option<String>,
+    carrier: &str,
+    name: &str,
+) -> Result<Secret, Failure> {
+    let token = read(name).unwrap_or_default();
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(Failure(format!(
+            "the environment variable {name} holds no auth token or secret, and \
+             `telephony.{carrier}` names it"
+        )));
+    }
+    Ok(Secret::new(token))
+}
+
+/// `answering`, with how calls are placed through the API of `carrier`
+/// where `places` says: through the key its requests are checked with, if
+/// `same_key`, or the one `places` names. What cannot be asked so is said
+/// now, and not at the first call.
+fn placing(
+    answering: Option<Answering>,
+    carrier: Carrier,
+    places: Option<&config::Places>,
+    same_key: bool,
+    read: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<Answering>, Failure> {
+    let (Some(mut answering), Some(places)) = (answering.clone(), places) else {
+        return Ok(answering);
+    };
+    let name = carrier.name();
+    let key = match &places.key_env {
+        Some(variable) => token_in(read, name, variable)?,
+        None if same_key => answering.secret.clone(),
+        None => {
+            return Err(Failure(format!(
+                "`telephony.{name}.places.key_env` names the environment variable that holds \
+                 what {name}'s API is asked with"
+            )));
+        }
+    };
+    let api = Api {
+        base: places
+            .api
+            .clone()
+            .unwrap_or_else(|| carrier.api().to_owned()),
+        account: places.account.clone().unwrap_or_default(),
+        user: places.user.clone().unwrap_or_default(),
+        key,
+        application: places.application.clone().unwrap_or_default(),
+    };
+    let trial = Placing {
+        to: "+15550101",
+        from: "+15550100",
+        answer: "https://voice.example/",
+        stream: Some("wss://voice.example/"),
+        at: SystemTime::now(),
+    };
+    carrier.placement(&api, &trial).map_err(|why| {
+        Failure(format!(
+            "`telephony.{name}.places` cannot place a call: {why}"
+        ))
+    })?;
+    answering.places = Some(api);
+    Ok(Some(answering))
 }
 
 /// What a form holds: its fields, as they read once they are decoded.
@@ -583,6 +708,100 @@ async fn asked_with_fields(
         return Err(Problem::of(ErrorCode::Malformed, detail).into());
     };
     Ok((asked, body, fields))
+}
+
+/// A call to place, as `POST /v1/calls` asks for it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaceCall {
+    /// The carrier, by its name.
+    carrier: String,
+    /// The number that is called.
+    to: String,
+    /// The number it is called from: one of the account's.
+    from: String,
+}
+
+/// Places a call through a carrier's API, for whoever holds a control
+/// key. The agent that answers the carrier's calls is on it once it is
+/// answered.
+pub(crate) async fn place(
+    State(daemon): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Result<Response, Refused> {
+    http::control(&daemon, &headers)?;
+    let asked: PlaceCall = http::read(&daemon, &headers, body).await?;
+    let (carrier, telephony, answering) = daemon.answers(&asked.carrier)?;
+    let Some(api) = &answering.places else {
+        let detail = format!(
+            "calls of {carrier} are answered and not placed: `telephony.{carrier}.places` says how"
+        );
+        return Err(Problem::of(ErrorCode::OutOfPlace, detail).into());
+    };
+    let answer = telephony.asked_at("https", &format!("/v1/telephony/{carrier}/voice"), None);
+    // Exotel connects a call it places to a stream straight away: its
+    // session, and the ticket that lets the stream in, are made first.
+    let mut made = None;
+    let mut stream = None;
+    if carrier == Carrier::Exotel {
+        let created = daemon.create_for_a_call(&answering.agent)?;
+        let about = AskedAbout {
+            call: "",
+            account: None,
+        };
+        let answered = carrier
+            .answer(
+                &telephony.stream_of(carrier),
+                about,
+                &answering.secret,
+                &[(TICKET, created.client_token.as_str())],
+            )
+            .map_err(|why| Problem::of(ErrorCode::Internal, why.to_string()))?;
+        stream = serde_json::from_str::<serde_json::Value>(&answered.body)
+            .ok()
+            .and_then(|answer| answer.get("url")?.as_str().map(str::to_owned));
+        made = Some(created);
+    }
+    let placing = Placing {
+        to: &asked.to,
+        from: &asked.from,
+        answer: &answer,
+        stream: stream.as_deref(),
+        at: SystemTime::now(),
+    };
+    let placed = carrier
+        .place(&telephony.http, api, &placing)
+        .await
+        .map_err(|error| {
+            problem(
+                StatusCode::BAD_GATEWAY,
+                ErrorCode::Internal,
+                &format!("{carrier} did not place the call: {error}"),
+            )
+        })?;
+    if let Some(created) = &made {
+        // The stream is let in for the call Exotel says it placed.
+        let session = u128::from_str_radix(&created.session, 16).map(SessionId);
+        let (Some(call), Ok(session)) = (&placed.call, session) else {
+            let detail = format!("{carrier} placed the call and did not say which it is");
+            return Err(problem(StatusCode::BAD_GATEWAY, ErrorCode::Internal, &detail).into());
+        };
+        let answer = Answer {
+            content_type: "application/json",
+            body: String::new(),
+        };
+        telephony
+            .calls()
+            .remember((carrier, call.clone()), Answered { session, answer });
+    }
+    let said = serde_json::json!({
+        "carrier": carrier.name(),
+        "call": placed.call,
+        "request": placed.request,
+        "session": made.map(|created| created.session),
+    });
+    Ok(http::json(StatusCode::CREATED, &said))
 }
 
 /// Answers a carrier that asks what follows a stream that is over:

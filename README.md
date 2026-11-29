@@ -239,7 +239,12 @@ password_env = "EXOTEL_STREAM_PASSWORD"
 [telephony.jambonz]                   # an application whose call webhook is the daemon's
 agent = "front-desk"
 secret_env = "JAMBONZ_WEBHOOK_SECRET"
+
+[telephony.twilio.places]             # calls placed with POST /v1/calls, through Twilio's API
+account = "AC…"                      # asked with the auth token above
 ```
+
+`POST /v1/calls` with `{"carrier": "twilio", "to": "+…", "from": "+…"}` places a call through the carrier's API, and the agent is on it once it is answered. The other carriers take a `places` table too: Telnyx, Vonage, Exotel and jambonz with the variable their API key is in (`key_env`), and Telnyx, Vonage and jambonz with the application a call is of.
 
 The number is told, at Twilio, to ask `https://voice.example/v1/telephony/twilio/voice` when a call comes in, and likewise at the others with their names. The daemon checks that the request is signed as its carrier signs, makes a session of the agent, and answers with the document that connects the call to a stream of its own (`wss://voice.example/v1/telephony/twilio/stream`, and so on), which whatever ends TLS in front of the daemon has to pass on as a WebSocket. The session is one like any other from there: an application follows it and writes to it with a control key. This is written from the carriers' documentation and tested against a stand-in for each. **No call has been made through any of them yet**: that is left to whoever has an account, and [CONTRIBUTING](CONTRIBUTING.md) says what such a call is to find out and how to report it. Section 8.7 of the [architecture](docs/architecture.md) says what is not known until one is.
 
