@@ -16,7 +16,7 @@ use waveport_ports::transport::{
     TransportEvent,
 };
 
-use crate::{Carrier, Heard, Started};
+use crate::{Carrier, Heard, Out, Started};
 
 /// How long a carrier that connected may take to say which call its
 /// stream is of.
@@ -155,6 +155,7 @@ impl Call {
                 stream: started.stream,
                 runs: Runs::default(),
                 void_to: None,
+                held: None,
                 inbound: match heard {
                     Codec::Pcm(rate) => Inbound::pcm(rate),
                     // A carrier sends nothing else.
@@ -334,6 +335,11 @@ struct Far {
     /// throws away, and those are of audio nobody heard: no mark of
     /// that run or of one before it is believed from then on.
     void_to: Option<u32>,
+    /// Audio of a response that was gathered and not sent yet, for a
+    /// carrier that takes no less than so much in a message: the run it
+    /// is of, its bytes, how many samples of the run were sent with it,
+    /// and whether it ends the run.
+    held: Option<(u32, Vec<u8>, u32, bool)>,
     inbound: Inbound,
 }
 
@@ -359,12 +365,19 @@ impl Far {
                     }
                 }
                 Either::Right(Ok(Some(WsMessage::Text(text)))) => {
-                    if self.hear(text.as_str(), &mut events).await {
+                    let heard = self.carrier.read(text.as_str());
+                    if self.hear(heard, &mut events).await {
                         break End::Left;
                     }
                 }
-                // A carrier's stream is text. What is not is none of it.
-                Either::Right(Ok(Some(WsMessage::Binary(_)))) => {}
+                // Audio, from a carrier that sends it so. From another it
+                // is none of its stream.
+                Either::Right(Ok(Some(WsMessage::Binary(bytes)))) => {
+                    let heard = self.carrier.read_bytes(bytes);
+                    if self.hear(Ok(heard), &mut events).await {
+                        break End::Left;
+                    }
+                }
                 Either::Right(Ok(None) | Err(_)) => break End::Left,
             }
         };
@@ -391,6 +404,10 @@ impl Far {
                 let (number, before) = (run.number, run.sent);
                 run.sent = before.saturating_add(samples);
                 let sent = run.sent;
+                // What is held of another response goes before this one.
+                if self.held.as_ref().is_some_and(|(held, ..)| *held != number) {
+                    self.send_held(conn).await?;
+                }
                 // A carrier says a mark back when the caller has been
                 // played everything before it. One where a response
                 // begins says when the caller is about to hear it: until
@@ -400,29 +417,46 @@ impl Far {
                     let begins = self.carrier.mark(&self.stream, &begins);
                     conn.send_text(begins).await?;
                 }
-                if !payload.is_empty() {
-                    let media = self.carrier.media(&self.stream, &payload);
-                    conn.send_text(media).await?;
+                let (least, _) = self.carrier.piece();
+                if least == 0 {
+                    if !payload.is_empty() {
+                        send(conn, self.carrier.media(&self.stream, &payload)).await?;
+                    }
+                    // And one after every frame says how far the caller
+                    // has heard it, to within that frame.
+                    let after = mark_name(number, sent, last);
+                    return conn
+                        .send_text(self.carrier.mark(&self.stream, &after))
+                        .await;
                 }
-                // And one after every frame says how far the caller has
-                // heard it, to within that frame.
-                let after = mark_name(number, sent, last);
-                conn.send_text(self.carrier.mark(&self.stream, &after))
-                    .await
+                // A carrier that takes no less than so much is sent it
+                // as it is gathered, and a mark after each piece.
+                let held = self
+                    .held
+                    .get_or_insert_with(|| (number, Vec::new(), 0, false));
+                held.1.extend_from_slice(&payload);
+                (held.2, held.3) = (sent, last);
+                if held.1.len() >= least || last {
+                    self.send_held(conn).await?;
+                }
+                Ok(())
             }
             // It is of no response: nothing is to be said back for it.
             Command::Tone { payload } => {
                 if payload.is_empty() {
                     return Ok(());
                 }
-                let media = self.carrier.media(&self.stream, &payload);
-                conn.send_text(media).await
+                let mut tone = payload.to_vec();
+                self.made_up(&mut tone);
+                send(conn, self.carrier.media(&self.stream, &tone)).await
             }
             Command::Press { key } => match self.carrier.press(key) {
                 Some(pressed) => conn.send_text(pressed).await,
                 None => Ok(()),
             },
             Command::Clear { tag } => {
+                // What was gathered and not sent goes with the rest.
+                self.held = None;
                 // A response of which nothing was sent has nothing to
                 // discard.
                 let Some(run) = self.runs.tagged(tag) else {
@@ -438,11 +472,38 @@ impl Far {
         }
     }
 
+    /// `audio` made up with silence to the least a message to the carrier
+    /// holds, and to a multiple of what it is a multiple of.
+    fn made_up(&self, audio: &mut Vec<u8>) {
+        let (least, multiple) = self.carrier.piece();
+        let length = audio.len().max(least).next_multiple_of(multiple.max(1));
+        audio.resize(length, 0);
+    }
+
+    /// Sends what was gathered of a response, made up to a piece, and
+    /// the mark that follows it.
+    async fn send_held(&mut self, conn: &mut WsConn) -> Result<(), PortError> {
+        let Some((number, mut audio, sent, last)) = self.held.take() else {
+            return Ok(());
+        };
+        if !audio.is_empty() {
+            self.made_up(&mut audio);
+            send(conn, self.carrier.media(&self.stream, &audio)).await?;
+        }
+        let after = mark_name(number, sent, last);
+        conn.send_text(self.carrier.mark(&self.stream, &after))
+            .await
+    }
+
     /// Takes what the carrier said. Returns whether it said that the
     /// call is over.
-    async fn hear(&mut self, text: &str, events: &mut Events<TransportEvent>) -> bool {
+    async fn hear(
+        &mut self,
+        heard: Result<Heard, crate::Malformed>,
+        events: &mut Events<TransportEvent>,
+    ) -> bool {
         let who = self.who;
-        match self.carrier.read(text) {
+        match heard {
             Ok(Heard::Audio(audio)) => {
                 // Audio that cannot be cut into packets is passed over:
                 // there is nobody to tell that it was not taken.
@@ -485,6 +546,14 @@ impl Far {
             tag: run.tag,
             played: spoken_rate(self.carrier).length_of(samples),
         })
+    }
+}
+
+/// Sends `out` as the carrier takes it.
+async fn send(conn: &mut WsConn, out: Out) -> Result<(), PortError> {
+    match out {
+        Out::Text(text) => conn.send_text(text).await,
+        Out::Binary(bytes) => conn.send_binary(bytes).await,
     }
 }
 

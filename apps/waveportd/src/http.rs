@@ -16,7 +16,8 @@
 //! | `POST /start` | a client token, a control key, or anyone where the daemon has no key | a name to make an offer under, as a client of Pipecat's asks for one |
 //! | `POST /api/offer`, `POST /sessions/{name}/api/offer` | the same, or whoever holds the name | the answer to the offer of a client of Pipecat's |
 //! | `PATCH` on the same | whoever made the offer | that it was heard |
-//! | `POST /v1/telephony/{carrier}/voice` | the carrier, which signs what it asks | the document that connects its call to a stream |
+//! | `POST` or `GET /v1/telephony/{carrier}/voice` | the carrier, which signs what it asks | the document that connects its call to a stream |
+//! | `POST /v1/telephony/{carrier}/done` | jambonz, when a stream is over | that the call ends |
 //! | `GET /v1/telephony/{carrier}/stream` | the carrier, with what the answer gave its stream to say | a WebSocket that carries the call |
 //! | `GET /healthz` | anyone | 200, or 503 while the daemon stops |
 //!
@@ -175,7 +176,11 @@ pub(crate) fn router(daemon: &Arc<Shared>) -> Router {
             "/sessions/{name}/api/offer",
             post(pipecat::offer_of).patch(pipecat::candidates_of),
         )
-        .route("/v1/telephony/{carrier}/voice", post(calls::voice))
+        .route(
+            "/v1/telephony/{carrier}/voice",
+            post(calls::voice).get(calls::voice),
+        )
+        .route("/v1/telephony/{carrier}/done", post(calls::done))
         .route("/v1/telephony/{carrier}/stream", get(calls::stream))
         .fallback(nowhere)
         .layer(middleware::from_fn_with_state(Arc::clone(daemon), gate));

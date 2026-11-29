@@ -1,0 +1,4 @@
+{"callSid":"8d8c7a6e-1ad6-4c4b-8f3a-6d1b0b1e0a11","direction":"inbound","from":"+15550100","to":"+15550101","callId":"made-up-call-id","sipStatus":200,"callStatus":"in-progress","accountSid":"5e3c7a6e-0000-4c4b-8f3a-6d1b0b1e0a22","applicationSid":"7a1c7a6e-0000-4c4b-8f3a-6d1b0b1e0a33","sampleRate":16000,"mixType":"mono","waveport":{"ticket":"wpc1_madeup"}}
+{"event":"dtmf","dtmf":"2","duration":"1600"}
+{"type":"mark","data":{"name":"r0.320","event":"playout"}}
+{"type":"mark","data":{"name":"r0.640","event":"cleared"}}

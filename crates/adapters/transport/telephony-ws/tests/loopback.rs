@@ -20,6 +20,7 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
+use waveport_adapter_kit::secret::Secret;
 use waveport_adapter_kit::ws::{WsConn, WsMessage};
 use waveport_domain::event::Key;
 use waveport_domain::ids::{Epoch, GenId, OpTag, ParticipantId};
@@ -331,6 +332,9 @@ async fn a_transport_says_what_a_telephone_can_do() {
             Codec::Pcm(Rate::Hz16000),
             KeysOut::OutOfBand,
         ),
+        (Carrier::Vonage, Codec::Pcm(Rate::Hz16000), KeysOut::Tones),
+        (Carrier::Exotel, Codec::Pcm(Rate::Hz16000), KeysOut::Tones),
+        (Carrier::Jambonz, Codec::Pcm(Rate::Hz16000), KeysOut::Tones),
     ] {
         let (line, _sim) = call(carrier).await;
         let caps = line.transport.caps();
@@ -352,12 +356,19 @@ async fn a_call_says_which_it_is_and_what_its_answer_gave_it() {
         let about = carrier.asks_about(&form).unwrap();
         assert_eq!(about.call, ringing.call, "{carrier}");
         let given = [("once", "a-made-up-ticket"), ("note", "a<b & \"c\" 'd'")];
+        let key = Secret::new("made-up:password");
         let answer = carrier
-            .answer("wss://voice.example/stream", about, &given)
+            .answer("wss://voice.example/stream", about, &key, &given)
             .unwrap();
-        assert_eq!(answer.content_type, "text/xml; charset=utf-8");
+        let kind = match carrier {
+            Carrier::Twilio | Carrier::Telnyx | Carrier::Plivo => "text/xml; charset=utf-8",
+            _ => "application/json",
+        };
+        assert_eq!(answer.content_type, kind, "{carrier}");
         let answered = Answered::read(carrier, &answer.body).unwrap();
-        assert_eq!(answered.stream, "wss://voice.example/stream", "{carrier}");
+        // Exotel's stream says in its address what it was given.
+        let stream = answered.stream.split('?').next().unwrap();
+        assert_eq!(stream, "wss://voice.example/stream", "{carrier}");
 
         let (call, sim) = rings(carrier, &answered.parameters).await;
         assert_eq!(call.carrier(), carrier);
@@ -365,10 +376,15 @@ async fn a_call_says_which_it_is_and_what_its_answer_gave_it() {
         // The call is the one that was asked about, whatever the stream
         // calls it.
         assert_eq!(started.call, sim.ringing().call, "{carrier}");
-        assert_eq!(started.stream, sim.ringing().stream);
+        // Vonage and jambonz name a stream by its call.
+        let stream = match carrier {
+            Carrier::Vonage | Carrier::Jambonz => &sim.ringing().call,
+            _ => &sim.ringing().stream,
+        };
+        assert_eq!(&started.stream, stream, "{carrier}");
         assert_eq!(started.heard, carrier.spoken(), "{carrier}");
-        let account = (carrier != Carrier::Plivo || started.account.is_some())
-            .then(|| sim.ringing().account.clone());
+        // Vonage names no account on its stream.
+        let account = (carrier != Carrier::Vonage).then(|| sim.ringing().account.clone());
         assert_eq!(started.account, account, "{carrier}");
         let said: Vec<(&str, &str)> = started
             .parameters
@@ -1155,6 +1171,184 @@ async fn the_stand_in_takes_no_answer_that_would_not_play_what_the_session_sends
         assert_eq!(
             Answered::read(carrier, plays).unwrap().stream,
             "wss://v.example/s"
+        );
+        assert_eq!(Answered::read(carrier, other), None, "{carrier}");
+    }
+}
+
+#[tokio::test]
+async fn exotel_is_sent_pieces_of_a_hundred_milliseconds_and_told_what_was_played_after_each() {
+    let (mut line, mut sim) = call(Carrier::Exotel).await;
+    let frame = |of: OpTag, at: u32, payload: &'static [u8], last: bool| FrameOut {
+        tag: of,
+        at: ms(at * 20),
+        length: ms(20),
+        payload,
+        last,
+    };
+    // Five frames of 20 ms at 16 kHz are a piece, sent as the fifth is,
+    // before the response has ended.
+    for at in 0..5 {
+        line.transport
+            .try_send(frame(tag(1), at, &[1; 640], false))
+            .unwrap();
+    }
+    let sent = line.sends(&mut sim, 3).await;
+    assert_eq!(
+        sent,
+        [
+            Sent::Mark("r0.0".to_owned()),
+            Sent::Audio(Bytes::from(vec![1; 3_200])),
+            Sent::Mark("r0.1600".to_owned()),
+        ]
+    );
+    // What is left at its end is made up with silence to a piece.
+    line.transport
+        .try_send(frame(tag(1), 5, &[2; 500], true))
+        .unwrap();
+    let sent = line.sends(&mut sim, 2).await;
+    let Sent::Audio(audio) = &sent[0] else {
+        panic!("the rest of the response: {sent:?}");
+    };
+    assert_eq!(audio.len(), 3_200);
+    assert!(audio[..500].iter().all(|byte| *byte == 2));
+    assert!(audio[500..].iter().all(|byte| *byte == 0));
+    assert_eq!(sent[1], Sent::Mark("r0.1920.end".to_owned()));
+
+    // A piece of more than 100 ms is made up to a multiple of 320 bytes.
+    for at in 0..5 {
+        line.transport
+            .try_send(frame(tag(2), at, &[3; 700], false))
+            .unwrap();
+    }
+    let sent = line.sends(&mut sim, 3).await;
+    let Sent::Audio(audio) = &sent[1] else {
+        panic!("a piece: {sent:?}");
+    };
+    assert_eq!(audio.len(), 3_520);
+
+    // What is held of a response goes before the next one begins.
+    line.transport
+        .try_send(frame(tag(3), 0, &[4; 640], false))
+        .unwrap();
+    line.transport
+        .try_send(frame(tag(4), 0, &[5; 640], true))
+        .unwrap();
+    let sent = line.sends(&mut sim, 6).await;
+    let names: Vec<&str> = sent
+        .iter()
+        .filter_map(|sent| match sent {
+            Sent::Mark(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["r2.0", "r2.320", "r3.0", "r3.320.end"]);
+    assert_eq!(
+        sent[1],
+        Sent::Audio(Bytes::from([vec![4; 640], vec![0; 2_560]].concat()))
+    );
+
+    // A response that ends with nothing is sent no audio, and a tone is
+    // made up to a piece too.
+    let nothing = FrameOut {
+        length: ms(0),
+        ..frame(tag(5), 0, &[], true)
+    };
+    line.transport.try_send(nothing).unwrap();
+    let sent = line.sends(&mut sim, 2).await;
+    assert_eq!(
+        sent,
+        [
+            Sent::Mark("r4.0".to_owned()),
+            Sent::Mark("r4.0.end".to_owned())
+        ]
+    );
+    let tone = ToneOut {
+        length: ms(20),
+        payload: &[6; 640],
+    };
+    line.transport.try_send_tone(tone).unwrap();
+    let sent = line.sends(&mut sim, 1).await;
+    assert_eq!(
+        sent,
+        [Sent::Audio(Bytes::from(
+            [vec![6; 640], vec![0; 2_560]].concat()
+        ))]
+    );
+    assert_eq!(sim.complaints(), [] as [String; 0]);
+}
+
+#[tokio::test]
+async fn the_stand_in_complains_of_what_vonage_exotel_and_jambonz_warn_of() {
+    let (mut conn, mut sim) = connected(Carrier::Exotel).await;
+    let stream = sim.ringing().stream.clone();
+    // Bytes, which Exotel takes none of; less than a piece; and a piece
+    // that is no multiple of 320 bytes.
+    conn.send_binary(Bytes::from_static(&[0, 0])).await.unwrap();
+    for bytes in [640, 3_300] {
+        let payload =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0; bytes]);
+        let media = format!(
+            r#"{{"event":"media","stream_sid":"{stream}","media":{{"payload":"{payload}"}}}}"#
+        );
+        conn.send_text(media).await.unwrap();
+    }
+    conn.send_text(format!(r#"{{"event":"clear","stream_sid":"{stream}"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(sim.next().await, Ok(Some(Sent::Clear)));
+    assert_eq!(sim.complaints().len(), 3, "{:?}", sim.complaints());
+
+    for carrier in [Carrier::Vonage, Carrier::Jambonz] {
+        let (mut conn, mut sim) = connected(carrier).await;
+        // Half a sample, and a mark that names nothing.
+        conn.send_binary(Bytes::from_static(&[0, 0, 0]))
+            .await
+            .unwrap();
+        let nameless = match carrier {
+            Carrier::Vonage => r#"{"action":"notify"}"#,
+            _ => r#"{"type":"mark"}"#,
+        };
+        conn.send_text(nameless.to_owned()).await.unwrap();
+        conn.send_binary(Bytes::from_static(&[0, 0])).await.unwrap();
+        assert_eq!(
+            sim.next().await,
+            Ok(Some(Sent::Audio(Bytes::from_static(&[0, 0])))),
+            "{carrier}"
+        );
+        assert_eq!(
+            sim.complaints().len(),
+            2,
+            "{carrier}: {:?}",
+            sim.complaints()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_stand_in_takes_no_answer_of_vonage_exotel_or_jambonz_that_would_not_play_the_session()
+{
+    for (carrier, plays, other) in [
+        (
+            Carrier::Vonage,
+            r#"[{"action":"connect","endpoint":[{"type":"websocket","uri":"wss://v.example/s","content-type":"audio/l16;rate=16000"}]}]"#,
+            r#"[{"action":"connect","endpoint":[{"type":"websocket","uri":"wss://v.example/s","content-type":"audio/l16;rate=8000"}]}]"#,
+        ),
+        (
+            Carrier::Exotel,
+            r#"{"url":"wss://a:b@v.example/s?sample-rate=16000"}"#,
+            r#"{"url":"wss://a:b@v.example/s?sample-rate=8000"}"#,
+        ),
+        (
+            Carrier::Jambonz,
+            r#"[{"verb":"listen","url":"wss://v.example/s","sampleRate":16000,"bidirectionalAudio":{"enabled":true,"streaming":true,"sampleRate":16000}}]"#,
+            r#"[{"verb":"listen","url":"wss://v.example/s","sampleRate":16000,"bidirectionalAudio":{"enabled":true,"streaming":false,"sampleRate":16000}}]"#,
+        ),
+    ] {
+        let answered = Answered::read(carrier, plays).unwrap();
+        assert!(
+            answered.stream.starts_with("wss://v.example/s"),
+            "{carrier}"
         );
         assert_eq!(Answered::read(carrier, other), None, "{carrier}");
     }
