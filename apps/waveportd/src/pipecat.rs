@@ -64,7 +64,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
-use waveport_assembly::shown::{Asked, Position};
+use waveport_assembly::shown::Asked;
 use waveport_ports::journal::SessionId;
 use waveport_protocol::client::v1::{CLIENT_TOKEN, ErrorCode, features};
 use waveport_protocol::control::v1::Problem;
@@ -74,7 +74,7 @@ use waveport_transport_websocket::Hello;
 use crate::auth::{digest, same};
 use crate::daemon::{Shared, raised};
 use crate::http::{Refused, bearer, control, json, not_admitted, read, session, values};
-use crate::line::{self, Caller};
+use crate::line::{self, Caller, Since, Telling};
 use crate::rtvi::Gateway;
 use crate::webrtc::{self, IceServer, answering, no_call, unanswered};
 
@@ -459,7 +459,6 @@ async fn serve(leaves: Leaves, knock: Knock, ticket: Option<String>) {
     // are called, without what they were given and what they answered,
     // which no client is shown.
     let wanted = [features::SAID, features::HEARING, features::TOOLS];
-    let asked = Asked::of(wanted, false);
     let hello = Hello {
         features: wanted.map(str::to_owned).to_vec(),
         ..Hello::new(None)
@@ -471,12 +470,15 @@ async fn serve(leaves: Leaves, knock: Knock, ticket: Option<String>) {
         .stack
         .status(session)
         .map(|status| status.next_seq.get().saturating_sub(1));
+    let telling = Telling {
+        asked: Asked::of(wanted, false),
+        since: seen.map(Since::Made),
+    };
     let caller = Caller::Call(Box::new(caller), hello);
-    let Some((link, life)) = daemon.on_line(session, caller, None, asked).await else {
+    let Some((link, follower)) = daemon.on_line(session, caller, None, telling).await else {
         return;
     };
-    let back = seen.map(|seen| Position { life, seen });
-    line::tells(&daemon, session, life, asked, link, back).await;
+    line::tells(&daemon, session, link, follower).await;
 }
 
 /// Hears where a far end says it is.

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use waveport_assembly::shown::Asked;
+use waveport_assembly::shown::Follower;
 use waveport_assembly::stack::name;
 use waveport_assembly::{
     Agent, Context as _, Failure, ResumeToken, Settled, Stack, StackSpec, Told,
@@ -31,7 +31,7 @@ use waveport_transport_websocket::Welcome;
 use crate::auth::{Gate, Keys, Tickets};
 use crate::calls::Telephony;
 use crate::config::{Config, Limits};
-use crate::line::{ANOTHER_LINE, Caller, Handle, Link};
+use crate::line::{ANOTHER_LINE, Caller, Handle, Link, Telling};
 use crate::threads::Threads;
 use crate::webrtc::Webrtc;
 use crate::{http, serve};
@@ -153,6 +153,15 @@ fn stands(entry: &mut Entry) -> Stands {
             lined: entry.lined,
         },
     }
+}
+
+/// A session that runs, as a caller is put on its line: the life it is
+/// in, what it tells from its beginning if it was started for the
+/// caller, and its line if it is on one.
+struct Runs {
+    life: u64,
+    told: Option<Told>,
+    line: Option<Line>,
 }
 
 /// What whoever would start a session that was made for a call is
@@ -463,22 +472,27 @@ impl Shared {
     /// started on that line if it was made and has not run, and gone on
     /// with on it if it is kept and was on one. `back` is what a caller
     /// that comes back said of where it was; one that is new to the
-    /// session is given a token to come back with. `asked` is what the
-    /// caller is told beyond the facts.
+    /// session is given a token to come back with. `telling` is what
+    /// the caller is told beyond the facts, and from where.
     ///
-    /// Returns what the caller is told through, and the life the
-    /// session is in. A caller that cannot be put on the line has been
-    /// told why.
+    /// Returns what the caller is told through, and what follows the
+    /// session for it, from before the caller was on the line. A caller
+    /// that cannot be put on the line has been told why.
     pub(crate) async fn on_line(
         self: &Arc<Self>,
         id: SessionId,
         caller: Caller,
         back: Option<&Resume>,
-        asked: Asked,
-    ) -> Option<(Link, u64)> {
+        telling: Telling,
+    ) -> Option<(Link, Follower)> {
         let starting = match self.found(id, stands) {
             Ok(Stands::Runs(life, wire)) => {
-                return self.attach(id, caller, wire, life, back, asked).await;
+                let runs = Runs {
+                    life,
+                    told: None,
+                    line: wire,
+                };
+                return self.attach(id, caller, runs, back, telling).await;
             }
             Ok(Stands::Rests { starting, .. }) => starting,
             Err(problem) => return turned_away(caller, &problem).await,
@@ -487,7 +501,12 @@ impl Shared {
         // Whoever held it before may have started the session.
         let (agent, ran) = match self.found(id, stands) {
             Ok(Stands::Runs(life, wire)) => {
-                return self.attach(id, caller, wire, life, back, asked).await;
+                let runs = Runs {
+                    life,
+                    told: None,
+                    line: wire,
+                };
+                return self.attach(id, caller, runs, back, telling).await;
             }
             Ok(Stands::Rests {
                 ran: true,
@@ -511,8 +530,17 @@ impl Shared {
         }
         let (transport, handle) = caller.transport(FAR_END);
         let wire = Wire::Line(transport, handle);
-        match self.start(id, &agent, ran, Some(wire), false).await {
-            Ok((life, _, wire)) => self.attach(id, caller, wire, life, back, asked).await,
+        // Followed from before anything happens in it, and so from
+        // before its caller is on its line.
+        match self.start(id, &agent, ran, Some(wire), true).await {
+            Ok((life, told, wire)) => {
+                let runs = Runs {
+                    life,
+                    told,
+                    line: wire,
+                };
+                self.attach(id, caller, runs, back, telling).await
+            }
             Err(problem) => turned_away(caller, &problem).await,
         }
     }
@@ -542,20 +570,27 @@ impl Shared {
         let _ = self.start(id, &agent, false, Some(wire), false).await;
     }
 
-    /// Puts `caller` on `wire`, which is the line of the session `id`
-    /// in its life `life`, if it is on one.
+    /// Puts `caller` on the line of the session `id`, which `runs`
+    /// says, if it is on one.
     async fn attach(
         &self,
         id: SessionId,
         caller: Caller,
-        wire: Option<Line>,
-        life: u64,
+        runs: Runs,
         back: Option<&Resume>,
-        asked: Asked,
-    ) -> Option<(Link, u64)> {
+        telling: Telling,
+    ) -> Option<(Link, Follower)> {
+        let Runs {
+            life,
+            told,
+            line: wire,
+        } = runs;
         let Some(wire) = wire else {
             return turned_away(caller, &no_line()).await;
         };
+        // Before the caller is on the line, where the session meets it.
+        let follower = telling.begin(&self.stack, id, life, told);
+        let asked = telling.asked;
         let resume_token = match back {
             // It keeps the one it came with: a welcome that is lost on
             // the way then costs it nothing.
@@ -581,7 +616,7 @@ impl Shared {
         // session is over, under way with other audio, or on another
         // kind of line.
         let link = wire.handle.attach(caller, welcome).await?;
-        Some((link, life))
+        Some((link, follower))
     }
 
     /// How long the session `id` waits for a far end whose line
