@@ -1,0 +1,6 @@
+{"event":"connected"}
+{"event":"start","sequence_number":"1","stream_sid":"MZmadeupstream","start":{"stream_sid":"MZmadeupstream","call_sid":"CAmadeupcall","account_sid":"ACmadeupaccount","from":"+15550100","to":"+15550101","custom_parameters":{"ticket":"wpc1_madeup"},"media_format":{"encoding":"audio/x-raw","sample_rate":"16000","bit_rate":"16"}}}
+{"event":"media","sequence_number":3,"stream_sid":"MZmadeupstream","media":{"chunk":2,"timestamp":"200","payload":"AAABAAIAAwAEAA=="}}
+{"event":"dtmf","sequence_number":"4","stream_sid":"MZmadeupstream","dtmf":{"digit":"5","duration":"100"}}
+{"event":"mark","sequence_number":"5","stream_sid":"MZmadeupstream","mark":{"name":"r0.1600"}}
+{"event":"stop","sequence_number":"6","stream_sid":"MZmadeupstream","stop":{"call_sid":"CAmadeupcall","account_sid":"ACmadeupaccount","reason":"callended"}}

@@ -126,11 +126,130 @@ impl Ringing {
                 ("Direction", "inbound"),
                 ("Event", "StartApp"),
             ],
+            Carrier::Vonage => &[
+                ("to", self.to.as_str()),
+                ("from", self.from.as_str()),
+                ("endpoint_type", "phone"),
+                ("uuid", self.call.as_str()),
+                ("conversation_uuid", self.stream.as_str()),
+                ("region_url", "https://api-us-3.vonage.com"),
+            ],
+            // What the Voicebot applet asks its address with.
+            Carrier::Exotel => &[
+                ("CallSid", self.call.as_str()),
+                ("CallFrom", self.from.as_str()),
+                ("CallTo", self.to.as_str()),
+                ("Direction", "incoming"),
+                ("Created", "Sun, 29 Nov 2026 10:00:00"),
+                ("From", self.from.as_str()),
+                ("To", self.to.as_str()),
+                ("CurrentTime", "2026-11-29 10:00:00"),
+            ],
+            Carrier::Jambonz => &[
+                ("call_sid", self.call.as_str()),
+                ("call_id", "made-up-call-id"),
+                ("application_sid", "7a1c7a6e-0000-4c4b-8f3a-6d1b0b1e0a33"),
+                ("account_sid", self.account.as_str()),
+                ("direction", "inbound"),
+                ("from", self.from.as_str()),
+                ("to", self.to.as_str()),
+                ("call_status", "trying"),
+            ],
         };
         fields
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect()
+    }
+}
+
+/// How a carrier asks what to do with a call: its method, what follows
+/// the `?` of the address it asks at, and its body with what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asks {
+    /// `GET` or `POST`.
+    pub method: &'static str,
+    /// What the address says after its `?`, written. Empty for none.
+    pub query: String,
+    /// The body, written, and its `Content-Type`. Empty for none.
+    pub body: String,
+    /// What the body is, if there is one.
+    pub content_type: Option<&'static str>,
+}
+
+/// `text` as it is written in a form or an address.
+fn encoded(text: &str) -> String {
+    use core::fmt::Write as _;
+    text.bytes().fold(String::new(), |mut out, byte| {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+        out
+    })
+}
+
+/// `fields` as a form or a query writes them.
+#[must_use]
+pub fn written(fields: &[(String, String)]) -> String {
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)))
+        .collect();
+    fields.join("&")
+}
+
+/// `text` with what is written `%` and two hex digits put back.
+fn decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        if byte == b'%' {
+            out.push(u8::from_str_radix(text.get(at + 1..at + 3)?, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(byte);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+impl Ringing {
+    /// How the carrier asks what to do with the call, as each does by
+    /// itself or as this crate's documentation says it is set to.
+    #[must_use]
+    pub fn asks(&self, carrier: Carrier) -> Asks {
+        let form = self.form(carrier);
+        match carrier {
+            Carrier::Twilio | Carrier::Telnyx | Carrier::Plivo => Asks {
+                method: "POST",
+                query: String::new(),
+                body: written(&form),
+                content_type: Some("application/x-www-form-urlencoded"),
+            },
+            // A GET, which is what each does when nothing says otherwise.
+            Carrier::Vonage | Carrier::Exotel => Asks {
+                method: "GET",
+                query: written(&form),
+                body: String::new(),
+                content_type: None,
+            },
+            Carrier::Jambonz => {
+                let fields: serde_json::Map<String, serde_json::Value> = form
+                    .into_iter()
+                    .map(|(name, value)| (name, json!(value)))
+                    .collect();
+                Asks {
+                    method: "POST",
+                    query: String::new(),
+                    body: serde_json::Value::Object(fields).to_string(),
+                    content_type: Some("application/json"),
+                }
+            }
+        }
     }
 }
 
@@ -150,63 +269,138 @@ impl Answered {
     #[must_use]
     pub fn read(carrier: Carrier, document: &str) -> Option<Self> {
         match carrier {
-            Carrier::Twilio | Carrier::Telnyx => {
-                let (_, connect) = document.split_once("<Connect>")?;
-                let (connect, _) = connect.split_once("</Connect>")?;
-                let (_, stream) = connect.split_once("<Stream")?;
-                let (opening, inside) = stream.split_once('>')?;
-                let (inside, _) = inside.split_once("</Stream>")?;
-                let url = attribute(opening, "url")?;
-                // Telnyx plays only what a stream that is bidirectional
-                // asks for, and connects again by itself unless told not
-                // to: which a session would take for another call.
-                let asks =
-                    |name: &str, value: &str| attribute(opening, name).as_deref() == Some(value);
-                let plays = asks("bidirectionalMode", "rtp")
-                    && asks("bidirectionalCodec", "L16")
-                    && asks("bidirectionalSamplingRate", "16000")
-                    && asks("enableReconnect", "false");
-                if carrier == Carrier::Telnyx && !plays {
-                    return None;
-                }
-                let mut parameters = Vec::new();
-                for parameter in inside.split("<Parameter").skip(1) {
-                    let (opening, _) = parameter.split_once('>')?;
-                    parameters.push((attribute(opening, "name")?, attribute(opening, "value")?));
-                }
-                Some(Self {
-                    stream: url,
-                    parameters,
-                })
-            }
-            Carrier::Plivo => {
-                let (_, stream) = document.split_once("<Stream")?;
-                let (opening, inside) = stream.split_once('>')?;
-                let (url, _) = inside.split_once("</Stream>")?;
-                let asks =
-                    |name: &str, value: &str| attribute(opening, name).as_deref() == Some(value);
-                let plays = asks("bidirectional", "true")
-                    && asks("keepCallAlive", "true")
-                    && asks("contentType", "audio/x-l16;rate=16000");
-                if !plays {
-                    return None;
-                }
-                // What the stream is to say, as Plivo carries it.
-                let extra = attribute(opening, "extraHeaders").unwrap_or_default();
-                let parameters = extra
-                    .split(';')
-                    .filter(|pair| !pair.is_empty())
-                    .map(|pair| {
-                        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                        (name.to_owned(), value.to_owned())
-                    })
-                    .collect();
-                Some(Self {
-                    stream: unescaped(url.trim())?,
-                    parameters,
-                })
-            }
+            Carrier::Twilio | Carrier::Telnyx => Self::read_connect(carrier, document),
+            Carrier::Plivo => Self::read_plivo(document),
+            Carrier::Vonage => Self::read_vonage(document),
+            Carrier::Exotel => Self::read_exotel(document),
+            Carrier::Jambonz => Self::read_jambonz(document),
         }
+    }
+
+    fn read_connect(carrier: Carrier, document: &str) -> Option<Self> {
+        let (_, connect) = document.split_once("<Connect>")?;
+        let (connect, _) = connect.split_once("</Connect>")?;
+        let (_, stream) = connect.split_once("<Stream")?;
+        let (opening, inside) = stream.split_once('>')?;
+        let (inside, _) = inside.split_once("</Stream>")?;
+        let url = attribute(opening, "url")?;
+        // Telnyx plays only what a stream that is bidirectional
+        // asks for, and connects again by itself unless told not
+        // to: which a session would take for another call.
+        let asks = |name: &str, value: &str| attribute(opening, name).as_deref() == Some(value);
+        let plays = asks("bidirectionalMode", "rtp")
+            && asks("bidirectionalCodec", "L16")
+            && asks("bidirectionalSamplingRate", "16000")
+            && asks("enableReconnect", "false");
+        if carrier == Carrier::Telnyx && !plays {
+            return None;
+        }
+        let mut parameters = Vec::new();
+        for parameter in inside.split("<Parameter").skip(1) {
+            let (opening, _) = parameter.split_once('>')?;
+            parameters.push((attribute(opening, "name")?, attribute(opening, "value")?));
+        }
+        Some(Self {
+            stream: url,
+            parameters,
+        })
+    }
+
+    fn read_plivo(document: &str) -> Option<Self> {
+        let (_, stream) = document.split_once("<Stream")?;
+        let (opening, inside) = stream.split_once('>')?;
+        let (url, _) = inside.split_once("</Stream>")?;
+        let asks = |name: &str, value: &str| attribute(opening, name).as_deref() == Some(value);
+        let plays = asks("bidirectional", "true")
+            && asks("keepCallAlive", "true")
+            && asks("contentType", "audio/x-l16;rate=16000");
+        if !plays {
+            return None;
+        }
+        // What the stream is to say, as Plivo carries it.
+        let extra = attribute(opening, "extraHeaders").unwrap_or_default();
+        let parameters = extra
+            .split(';')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_owned(), value.to_owned())
+            })
+            .collect();
+        Some(Self {
+            stream: unescaped(url.trim())?,
+            parameters,
+        })
+    }
+
+    fn read_vonage(document: &str) -> Option<Self> {
+        let ncco: serde_json::Value = serde_json::from_str(document).ok()?;
+        let endpoint = ncco.pointer("/0/endpoint/0")?;
+        let plays = ncco.pointer("/0/action")?.as_str()? == "connect"
+            && endpoint.get("type")?.as_str()? == "websocket"
+            && endpoint.get("content-type")?.as_str()? == "audio/l16;rate=16000";
+        if !plays {
+            return None;
+        }
+        let parameters = endpoint
+            .get("headers")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+            .collect();
+        Some(Self {
+            stream: endpoint.get("uri")?.as_str()?.to_owned(),
+            parameters,
+        })
+    }
+
+    fn read_exotel(document: &str) -> Option<Self> {
+        let answer: serde_json::Value = serde_json::from_str(document).ok()?;
+        let url = answer.get("url")?.as_str()?;
+        // The name and the password go into the request for the
+        // stream; what follows the `?` is what the stream says.
+        let rest = url.strip_prefix("wss://")?;
+        let (_, rest) = rest.split_once('@')?;
+        let (place, query) = rest.split_once('?')?;
+        let mut parameters = Vec::new();
+        for field in query.split('&') {
+            let (name, value) = field.split_once('=')?;
+            parameters.push((decoded(name)?, decoded(value)?));
+        }
+        if !parameters
+            .iter()
+            .any(|(name, value)| name == "sample-rate" && value == "16000")
+        {
+            return None;
+        }
+        Some(Self {
+            stream: format!("wss://{place}?{query}"),
+            parameters,
+        })
+    }
+
+    fn read_jambonz(document: &str) -> Option<Self> {
+        let verbs: serde_json::Value = serde_json::from_str(document).ok()?;
+        let listen = verbs.get(0)?;
+        let plays = listen.get("verb")?.as_str()? == "listen"
+            && listen.get("sampleRate")?.as_u64()? == 16_000
+            && listen.pointer("/bidirectionalAudio/streaming")?.as_bool()?
+            && listen.pointer("/bidirectionalAudio/sampleRate")?.as_u64()? == 16_000;
+        if !plays {
+            return None;
+        }
+        let parameters = listen
+            .pointer("/metadata/waveport")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+            .collect();
+        Some(Self {
+            stream: listen.get("url")?.as_str()?.to_owned(),
+            parameters,
+        })
     }
 }
 
@@ -335,6 +529,37 @@ struct PlayTo {
 
 /// The least audio a message to Telnyx holds: 20 ms at 16 kHz.
 const TELNYX_LEAST: usize = 640;
+
+/// What a server may send on a stream of Vonage's, as text.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum ToVonage {
+    Notify { payload: MarkTo },
+    Clear {},
+}
+
+/// What a server may send on a stream of Exotel's.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
+enum ToExotel {
+    Media { stream_sid: String, media: MediaTo },
+    Mark { stream_sid: String, mark: MarkTo },
+    Clear { stream_sid: String },
+}
+
+/// What a server may send on a stream of jambonz's, as text.
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum ToJambonz {
+    #[serde(rename = "mark")]
+    Mark { data: MarkTo },
+    #[serde(rename = "killAudio")]
+    KillAudio {},
+}
+
+/// What a piece of audio to Exotel holds: "3,200 to 100,000 bytes, always
+/// a multiple of 320".
+const EXOTEL_PIECE: (usize, usize, usize) = (3_200, 100_000, 320);
 
 /// What the stand-in holds and has not played.
 #[derive(Debug)]
@@ -536,6 +761,46 @@ impl Sim {
                     "extra_headers": self.extra,
                 })
             }
+            // What the stream was given to say, beside Vonage's own.
+            Carrier::Vonage => {
+                let mut connected = named;
+                connected.insert("event".to_owned(), json!("websocket:connected"));
+                connected.insert("content-type".to_owned(), json!("audio/l16;rate=16000"));
+                serde_json::Value::Object(connected)
+            }
+            Carrier::Exotel => {
+                self.tells(json!({"event": "connected"}).to_string())
+                    .await?;
+                json!({
+                    "event": "start",
+                    "sequence_number": self.numbered(),
+                    "stream_sid": self.ringing.stream,
+                    "start": {
+                        "stream_sid": self.ringing.stream,
+                        "call_sid": self.ringing.call,
+                        "account_sid": self.ringing.account,
+                        "from": self.ringing.from,
+                        "to": self.ringing.to,
+                        "custom_parameters": named,
+                        "media_format": {"encoding": "audio/x-raw", "sample_rate": "16000", "bit_rate": "16"},
+                    },
+                })
+            }
+            // What is known of the call, and the verb's metadata beside
+            // it.
+            Carrier::Jambonz => json!({
+                "callSid": self.ringing.call,
+                "direction": "inbound",
+                "from": self.ringing.from,
+                "to": self.ringing.to,
+                "callId": "made-up-call-id",
+                "callStatus": "in-progress",
+                "accountSid": self.ringing.account,
+                "applicationSid": "7a1c7a6e-0000-4c4b-8f3a-6d1b0b1e0a33",
+                "sampleRate": 16000,
+                "mixType": "mono",
+                "waveport": named,
+            }),
         };
         self.tells(start.to_string()).await
     }
@@ -590,6 +855,21 @@ impl Sim {
                 },
                 "extra_headers": self.extra,
             }),
+            // Bytes, as they are.
+            Carrier::Vonage | Carrier::Jambonz => {
+                return self.tells_bytes(Bytes::copy_from_slice(audio)).await;
+            }
+            Carrier::Exotel => json!({
+                "event": "media",
+                "sequence_number": self.numbered(),
+                "stream_sid": self.ringing.stream,
+                "media": {
+                    "chunk": chunk,
+                    // Milliseconds since the stream began.
+                    "timestamp": (before / 16).to_string(),
+                    "payload": payload,
+                },
+            }),
         };
         self.tells(media.to_string()).await
     }
@@ -622,6 +902,14 @@ impl Sim {
                 "dtmf": {"track": "inbound", "digit": digit, "timestamp": "1705312250000"},
                 "extra_headers": self.extra,
             }),
+            Carrier::Vonage => json!({"event": "websocket:dtmf", "digit": digit, "duration": 260}),
+            Carrier::Exotel => json!({
+                "event": "dtmf",
+                "sequence_number": self.numbered(),
+                "stream_sid": self.ringing.stream,
+                "dtmf": {"digit": digit, "duration": "100"},
+            }),
+            Carrier::Jambonz => json!({"event": "dtmf", "dtmf": digit, "duration": "1600"}),
         };
         self.tells(pressed.to_string()).await
     }
@@ -652,6 +940,14 @@ impl Sim {
                 "streamId": self.ringing.stream,
                 "name": name,
             }),
+            Carrier::Vonage => json!({"event": "websocket:notify", "payload": {"name": name}}),
+            Carrier::Exotel => json!({
+                "event": "mark",
+                "sequence_number": self.numbered(),
+                "stream_sid": self.ringing.stream,
+                "mark": {"name": name},
+            }),
+            Carrier::Jambonz => json!({"type": "mark", "data": {"name": name, "event": "playout"}}),
         };
         self.tells(mark.to_string()).await
     }
@@ -706,8 +1002,17 @@ impl Sim {
             };
             let text = match conn.next().await {
                 Ok(Some(WsMessage::Text(text))) => text,
-                Ok(Some(WsMessage::Binary(_))) => {
-                    self.complaints.push("a message that is no text".to_owned());
+                Ok(Some(WsMessage::Binary(bytes))) => {
+                    // Audio, to a carrier that takes it so: samples of two
+                    // bytes.
+                    let takes = matches!(self.carrier, Carrier::Vonage | Carrier::Jambonz);
+                    if !takes || bytes.len() % 2 != 0 {
+                        self.complaints
+                            .push("a message of bytes that is no audio".to_owned());
+                        continue;
+                    }
+                    self.held.push_back(Held::Audio(bytes.clone()));
+                    self.taken = Some(Sent::Audio(bytes));
                     continue;
                 }
                 Ok(None) => {
@@ -748,6 +1053,9 @@ impl Sim {
             Carrier::Twilio => Self::taken_by_twilio(text),
             Carrier::Telnyx => Self::taken_by_telnyx(text),
             Carrier::Plivo => Self::taken_by_plivo(text),
+            Carrier::Vonage => Self::taken_by_vonage(text),
+            Carrier::Exotel => Self::taken_by_exotel(text),
+            Carrier::Jambonz => Self::taken_by_jambonz(text),
         };
         let (stream, sent) = match read {
             Ok(read) => read,
@@ -796,6 +1104,47 @@ impl Sim {
                 }
                 ToTelnyx::Mark { mark } => (None, Sent::Mark(mark.name)),
                 ToTelnyx::Clear {} => (None, Sent::Clear),
+            },
+        )
+    }
+
+    fn taken_by_vonage(text: &str) -> Result<(Option<String>, Sent), String> {
+        let not_taken = |error| format!("a message a carrier does not take: {error}");
+        Ok(
+            match serde_json::from_str::<ToVonage>(text).map_err(not_taken)? {
+                ToVonage::Notify { payload } => (None, Sent::Mark(payload.name)),
+                ToVonage::Clear {} => (None, Sent::Clear),
+            },
+        )
+    }
+
+    fn taken_by_exotel(text: &str) -> Result<(Option<String>, Sent), String> {
+        let not_taken = |error| format!("a message a carrier does not take: {error}");
+        Ok(
+            match serde_json::from_str::<ToExotel>(text).map_err(not_taken)? {
+                ToExotel::Media { stream_sid, media } => {
+                    let audio = audio_of(&media.payload)?;
+                    let (least, most, multiple) = EXOTEL_PIECE;
+                    if audio.len() < least || audio.len() > most || audio.len() % multiple != 0 {
+                        return Err(format!(
+                            "audio of {} bytes, not a piece Exotel takes",
+                            audio.len()
+                        ));
+                    }
+                    (Some(stream_sid), Sent::Audio(audio))
+                }
+                ToExotel::Mark { stream_sid, mark } => (Some(stream_sid), Sent::Mark(mark.name)),
+                ToExotel::Clear { stream_sid } => (Some(stream_sid), Sent::Clear),
+            },
+        )
+    }
+
+    fn taken_by_jambonz(text: &str) -> Result<(Option<String>, Sent), String> {
+        let not_taken = |error| format!("a message a carrier does not take: {error}");
+        Ok(
+            match serde_json::from_str::<ToJambonz>(text).map_err(not_taken)? {
+                ToJambonz::Mark { data } => (None, Sent::Mark(data.name)),
+                ToJambonz::KillAudio {} => (None, Sent::Clear),
             },
         )
     }
@@ -902,6 +1251,18 @@ impl Sim {
             // The documentation shows none: this is what Plivo's own
             // simulator of a carrier says.
             Carrier::Plivo => json!({"event": "stop"}),
+            Carrier::Exotel => json!({
+                "event": "stop",
+                "sequence_number": self.numbered(),
+                "stream_sid": self.ringing.stream,
+                "stop": {
+                    "call_sid": self.ringing.call,
+                    "account_sid": self.ringing.account,
+                    "reason": "callended",
+                },
+            }),
+            // These say nothing: they close the stream.
+            Carrier::Vonage | Carrier::Jambonz => return Ok(()),
         };
         self.tells(stop.to_string()).await
     }

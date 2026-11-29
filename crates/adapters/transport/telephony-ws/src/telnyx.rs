@@ -41,10 +41,6 @@ pub(crate) const CALL: &str = "waveport_call";
 /// The parameter that gives the stream the account the call is of.
 pub(crate) const ACCOUNT: &str = "waveport_account";
 
-/// The least audio a message may hold: 20 ms of samples of two bytes at
-/// 16 kHz.
-const LEAST: usize = 640;
-
 /// How long the name and the value of a `<Parameter>` may be together.
 /// Telnyx's documentation does not say: this is Twilio's, whose
 /// documents TeXML follows.
@@ -188,16 +184,10 @@ fn written(message: &Sent) -> String {
 }
 
 /// Audio for the caller: samples of two bytes, low byte first, at
-/// 16 kHz. Less than 20 ms is made up to that with silence, which is
-/// the least a message may hold.
+/// 16 kHz. It is 20 ms or more, which the transport makes it
+/// ([`Carrier::piece`](crate::Carrier::piece)).
 pub(crate) fn media(audio: &[u8]) -> String {
-    let payload = if audio.len() < LEAST {
-        let mut padded = audio.to_vec();
-        padded.resize(LEAST, 0);
-        STANDARD.encode(padded)
-    } else {
-        STANDARD.encode(audio)
-    };
+    let payload = STANDARD.encode(audio);
     written(&Sent::Media {
         media: Payload { payload },
     })
@@ -354,9 +344,7 @@ mod tests {
     use waveport_domain::event::Key;
     use waveport_ports::audio::{Codec, Law, Rate};
 
-    use super::{
-        ACCOUNT, CALL, LEAST, answer, clear, mark, media, public_of, read, signed, verify,
-    };
+    use super::{ACCOUNT, CALL, answer, clear, mark, media, public_of, read, signed, verify};
     use crate::{Asked, AskedAbout, Asking, Heard, Malformed, Unanswerable, Unverified};
 
     const FROM_CARRIER: &str = include_str!("../tests/fixtures/telnyx/from_carrier.jsonl");
@@ -478,7 +466,7 @@ mod tests {
 
     #[test]
     fn what_is_sent_is_what_the_documentation_shows() {
-        let audio: Vec<u8> = (0..LEAST).map(|n| u8::try_from(n % 251).unwrap()).collect();
+        let audio: Vec<u8> = (0..640).map(|n| u8::try_from(n % 251).unwrap()).collect();
         let [shown_media, shown_mark, shown_clear] = TO_CARRIER.lines().collect::<Vec<_>>()[..]
         else {
             panic!("three messages are shown");
@@ -503,8 +491,7 @@ mod tests {
         same(&mark("r0.320"), shown_mark);
         assert_eq!(clear(), shown_clear);
         assert_eq!(mark("r0.320"), shown_mark);
-        // 20 ms or more is sent as it is, and less is made up to 20 ms
-        // with silence.
+        // As it is given: the transport makes it 20 ms or more.
         let payload = |written: &str| -> Vec<u8> {
             let value: serde_json::Value = serde_json::from_str(written).unwrap();
             STANDARD
@@ -512,10 +499,6 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(payload(&media(&audio)), audio);
-        let short = payload(&media(&[1, 0, 2, 0]));
-        assert_eq!(short.len(), LEAST);
-        assert_eq!(&short[..4], &[1, 0, 2, 0]);
-        assert!(short[4..].iter().all(|byte| *byte == 0));
     }
 
     #[test]

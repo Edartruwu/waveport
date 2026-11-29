@@ -118,9 +118,10 @@ pub struct Control {
 /// ```
 ///
 /// Twilio is then told to ask `https://voice.example/v1/telephony/twilio/voice`
-/// when a call comes in. Telnyx (`[telephony.telnyx]`) and Plivo
-/// (`[telephony.plivo]`) are told to ask at their own names in the same
-/// place.
+/// when a call comes in. Telnyx (`[telephony.telnyx]`), Plivo
+/// (`[telephony.plivo]`), Vonage (`[telephony.vonage]`), Exotel
+/// (`[telephony.exotel]`) and jambonz (`[telephony.jambonz]`) are told to
+/// ask at their own names in the same place.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Telephony {
@@ -141,6 +142,15 @@ pub struct Telephony {
     /// The calls that Plivo brings.
     #[serde(default)]
     pub plivo: Option<Plivo>,
+    /// The calls that Vonage brings.
+    #[serde(default)]
+    pub vonage: Option<Vonage>,
+    /// The calls that Exotel brings.
+    #[serde(default)]
+    pub exotel: Option<Exotel>,
+    /// The calls that jambonz brings.
+    #[serde(default)]
+    pub jambonz: Option<Jambonz>,
 }
 
 /// The calls that Twilio brings.
@@ -214,6 +224,72 @@ pub struct Plivo {
     pub signed_streams: bool,
 }
 
+/// The calls that Vonage brings, to an application whose answer address
+/// is the daemon's, and which signs its webhooks.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vonage {
+    /// The agent that answers, by its name. It hears and speaks.
+    pub agent: String,
+    /// The name of the environment variable that holds the account's
+    /// signature secret, which Vonage signs its requests with, and the
+    /// request for a stream. The secret itself is never written here.
+    pub secret_env: String,
+    /// Whether a stream is turned away whose request is not signed as
+    /// Vonage signs: left out, it is let in by its ticket, and that is
+    /// said once where the daemon runs.
+    #[serde(default)]
+    pub signed_streams: bool,
+}
+
+/// The calls that Exotel brings, from a Voicebot applet whose URL is the
+/// daemon's: an `https` address that gives it the address of its stream,
+/// with the name and the password below in it, as
+/// `https://<username>:<password>@<public>/v1/telephony/exotel/voice`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exotel {
+    /// The agent that answers, by its name. It hears and speaks.
+    pub agent: String,
+    /// The name Exotel asks with. Exotel signs nothing: what it says of
+    /// who it is, is this name and the password.
+    pub username: String,
+    /// The name of the environment variable that holds the password.
+    pub password_env: String,
+    /// Whether a stream is turned away that does not come with the name
+    /// and the password: left out, it is let in by its ticket, and that
+    /// is said once where the daemon runs.
+    #[serde(default)]
+    pub signed_streams: bool,
+}
+
+/// The calls that jambonz brings, to an application whose call webhook is
+/// the daemon's, asked with a `POST`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Jambonz {
+    /// The agent that answers, by its name. It hears and speaks.
+    pub agent: String,
+    /// The name of the environment variable that holds the account's
+    /// webhook secret, which jambonz signs its webhooks with. Its stream
+    /// is asked for with it too.
+    pub secret_env: String,
+    /// The account whose calls are answered (`account_sid`). Left out,
+    /// every call that is signed with the secret is.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// Whether a stream is turned away that does not come with the
+    /// secret it was given: left out, it is let in by its ticket, and
+    /// that is said once where the daemon runs.
+    #[serde(default)]
+    pub signed_streams: bool,
+}
+
+/// A carrier whose calls are answered: its name, the agent that answers,
+/// and the setting that names the variable its secret is in, with that
+/// name, for a carrier that has one.
+type Answers<'a> = (&'static str, &'a str, Option<(&'static str, &'a str)>);
+
 impl Telephony {
     /// What follows `https://` in the address carriers reach the
     /// daemon at: its name, and its port if it says one.
@@ -227,19 +303,24 @@ impl Telephony {
     /// Whether any carrier's calls are answered.
     #[must_use]
     pub const fn answers(&self) -> bool {
-        self.twilio.is_some() || self.telnyx.is_some() || self.plivo.is_some()
+        self.twilio.is_some()
+            || self.telnyx.is_some()
+            || self.plivo.is_some()
+            || self.vonage.is_some()
+            || self.exotel.is_some()
+            || self.jambonz.is_some()
     }
 
     /// The carriers whose calls are answered, each by its name, with the
     /// agent that answers and the variable its token is in, for one that
     /// signs with a token.
-    fn carriers(&self) -> Vec<(&'static str, &str, Option<&str>)> {
+    fn carriers(&self) -> Vec<Answers<'_>> {
         let mut carriers = Vec::new();
         if let Some(twilio) = &self.twilio {
             carriers.push((
                 "twilio",
                 twilio.agent.as_str(),
-                Some(twilio.token_env.as_str()),
+                Some(("token_env", twilio.token_env.as_str())),
             ));
         }
         if let Some(telnyx) = &self.telnyx {
@@ -249,7 +330,28 @@ impl Telephony {
             carriers.push((
                 "plivo",
                 plivo.agent.as_str(),
-                Some(plivo.token_env.as_str()),
+                Some(("token_env", plivo.token_env.as_str())),
+            ));
+        }
+        if let Some(vonage) = &self.vonage {
+            carriers.push((
+                "vonage",
+                vonage.agent.as_str(),
+                Some(("secret_env", vonage.secret_env.as_str())),
+            ));
+        }
+        if let Some(exotel) = &self.exotel {
+            carriers.push((
+                "exotel",
+                exotel.agent.as_str(),
+                Some(("password_env", exotel.password_env.as_str())),
+            ));
+        }
+        if let Some(jambonz) = &self.jambonz {
+            carriers.push((
+                "jambonz",
+                jambonz.agent.as_str(),
+                Some(("secret_env", jambonz.secret_env.as_str())),
             ));
         }
         carriers
@@ -693,10 +795,12 @@ impl Config {
                      where {carrier} reaches the daemon: it signs what it asks with that address"
                 )));
             }
-            if token_env.is_some_and(|name| name.trim().is_empty()) {
+            if let Some((field, name)) = token_env
+                && name.trim().is_empty()
+            {
                 return Err(Failure(format!(
-                    "`telephony.{carrier}.token_env` names the environment variable that holds \
-                     the account's auth token"
+                    "`telephony.{carrier}.{field}` names the environment variable that holds \
+                     what the account's requests are checked with"
                 )));
             }
             match self.agents.get(agent) {

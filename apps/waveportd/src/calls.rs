@@ -40,19 +40,19 @@ use std::time::SystemTime;
 
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use waveport_adapter_kit::secret::Secret;
-use waveport_adapter_kit::ws::WsConn;
+use waveport_adapter_kit::ws::{self, WsConn};
 use waveport_assembly::Failure;
 use waveport_ports::journal::SessionId;
 use waveport_protocol::client::v1::ErrorCode;
 use waveport_protocol::control::v1::Problem;
 use waveport_transport_telephony_ws::{
-    Answer, Asked, AskedAbout, Call, Carrier, STARTS_WITHIN, Started,
+    Answer, Asked, AskedAbout, Call, Carrier, Posts, STARTS_WITHIN, Started,
 };
 
 use crate::config;
@@ -120,6 +120,9 @@ pub(crate) struct Telephony {
     twilio: Option<Answering>,
     telnyx: Option<Answering>,
     plivo: Option<Answering>,
+    vonage: Option<Answering>,
+    exotel: Option<Answering>,
+    jambonz: Option<Answering>,
     calls: Mutex<Calls>,
     /// Whether it has been said that a stream of each carrier came
     /// unsigned, in the order of [`Carrier::ALL`].
@@ -151,8 +154,8 @@ impl Telephony {
             let token = token.trim();
             if token.is_empty() {
                 return Err(Failure(format!(
-                    "the environment variable {name} holds no auth token, and \
-                     `telephony.{carrier}.token_env` names it"
+                    "the environment variable {name} holds no auth token or secret, and \
+                     `telephony.{carrier}` names it"
                 )));
             }
             Ok(Secret::new(token))
@@ -182,6 +185,42 @@ impl Telephony {
                 })
             }
         };
+        let vonage = match &config.vonage {
+            None => None,
+            Some(vonage) => Some(Answering {
+                agent: vonage.agent.clone(),
+                secret: token("vonage", &vonage.secret_env)?,
+                // Vonage names no account where it asks: its signature
+                // says whose a call is.
+                account: None,
+                signed_streams: vonage.signed_streams,
+            }),
+        };
+        let exotel = match &config.exotel {
+            None => None,
+            Some(exotel) => {
+                let password = token("exotel", &exotel.password_env)?;
+                let key = Secret::new(format!("{}:{}", exotel.username, password.expose()));
+                Carrier::Exotel.takes(&key).map_err(|what| {
+                    Failure(format!("`telephony.exotel` is not asked for so: {what}"))
+                })?;
+                Some(Answering {
+                    agent: exotel.agent.clone(),
+                    secret: key,
+                    account: None,
+                    signed_streams: exotel.signed_streams,
+                })
+            }
+        };
+        let jambonz = match &config.jambonz {
+            None => None,
+            Some(jambonz) => Some(Answering {
+                agent: jambonz.agent.clone(),
+                secret: token("jambonz", &jambonz.secret_env)?,
+                account: jambonz.account.clone(),
+                signed_streams: jambonz.signed_streams,
+            }),
+        };
         let plivo = match &config.plivo {
             None => None,
             Some(plivo) => Some(Answering {
@@ -198,6 +237,9 @@ impl Telephony {
             twilio,
             telnyx,
             plivo,
+            vonage,
+            exotel,
+            jambonz,
             calls: Mutex::default(),
             said_unsigned: Default::default(),
         }))
@@ -233,6 +275,9 @@ impl Telephony {
             Carrier::Twilio => self.twilio.as_ref(),
             Carrier::Telnyx => self.telnyx.as_ref(),
             Carrier::Plivo => self.plivo.as_ref(),
+            Carrier::Vonage => self.vonage.as_ref(),
+            Carrier::Exotel => self.exotel.as_ref(),
+            Carrier::Jambonz => self.jambonz.as_ref(),
             // A carrier this daemon has not learnt to be told of.
             _ => None,
         }
@@ -363,7 +408,12 @@ impl Shared {
         let made = self.create_for_a_call(&answering.agent)?;
         let stream = telephony.stream_of(carrier);
         let answer = carrier
-            .answer(&stream, about, &[(TICKET, made.client_token.as_str())])
+            .answer(
+                &stream,
+                about,
+                &answering.secret,
+                &[(TICKET, made.client_token.as_str())],
+            )
             .map_err(|unanswerable| {
                 eprintln!("waveportd: a call could not be answered: {unanswerable}");
                 Problem::of(ErrorCode::Internal, "the call could not be answered")
@@ -412,39 +462,16 @@ pub(crate) async fn voice(
     request: Request,
 ) -> Result<Response, Refused> {
     let (carrier, telephony, answering) = daemon.answers(&named)?;
-    let (asked, body) = request.into_parts();
-    let is_a_form = said(&asked.headers, CONTENT_TYPE)
-        .and_then(|kind| kind.split(';').next())
-        .is_some_and(|kind| {
-            kind.trim()
-                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        });
-    if !is_a_form {
-        return Err(problem(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ErrorCode::Unsupported,
-            "a carrier asks with a form, and says so: `Content-Type: \
-             application/x-www-form-urlencoded`",
-        )
-        .into());
-    }
-    let Ok(body) = to_bytes(body, daemon.limits.body_bytes).await else {
-        return Err(problem(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            ErrorCode::Malformed,
-            "the body is larger than a body may be, or did not arrive",
-        )
-        .into());
-    };
-    let Some(fields) = form(&body) else {
-        return Err(Problem::of(ErrorCode::Malformed, "the body is no form").into());
-    };
+    let (asked, body, fields) = asked_with_fields(&daemon, carrier, request).await?;
     let url = telephony.asked_at("https", asked.uri.path(), asked.uri.query());
     let headers = headers_of(&asked.headers);
+    // What is posted is signed as its fields, which those that sign a
+    // body pass over; the fields of an address are signed with it.
+    let posted = asked.method == Method::POST;
     let signed = Asked {
         url: &url,
         headers: &headers,
-        form: &fields,
+        form: if posted { &fields } else { &[] },
         body: &body,
         at: SystemTime::now(),
     };
@@ -471,6 +498,124 @@ pub(crate) async fn voice(
     Ok(response)
 }
 
+/// What a form is.
+const FORM: &str = "application/x-www-form-urlencoded";
+
+/// What JSON is.
+const JSON: &str = "application/json";
+
+/// What a request says its body is, in lower case and without what
+/// follows a `;`.
+fn kind_of(headers: &HeaderMap) -> Option<String> {
+    let kind = said(headers, CONTENT_TYPE)?;
+    let kind = kind.split(';').next().unwrap_or(kind);
+    Some(kind.trim().to_ascii_lowercase())
+}
+
+/// The fields of a JSON object: its members that are text. `None` for
+/// a body that is no object.
+fn json_fields(body: &[u8]) -> Option<Vec<(String, String)>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let fields = value
+        .as_object()?
+        .iter()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .collect();
+    Some(fields)
+}
+
+/// A carrier's request, its body, and the fields it holds: those of its
+/// address for a `GET`, and of its form or its JSON for a `POST`.
+async fn asked_with_fields(
+    daemon: &Shared,
+    carrier: Carrier,
+    request: Request,
+) -> Result<
+    (
+        axum::http::request::Parts,
+        axum::body::Bytes,
+        Vec<(String, String)>,
+    ),
+    Refused,
+> {
+    let (asked, body) = request.into_parts();
+    let kind = kind_of(&asked.headers);
+    let posted = asked.method == Method::POST;
+    let (expected, why) = match carrier.posts() {
+        Posts::Form => (
+            Some(FORM),
+            "a carrier asks with a form, and says so: `Content-Type: \
+             application/x-www-form-urlencoded`",
+        ),
+        Posts::Json => (
+            Some(JSON),
+            "this carrier asks with JSON, and says so: `Content-Type: application/json`",
+        ),
+        Posts::Nothing => (None, "this carrier asks with a `GET`"),
+    };
+    if posted && (expected.is_none() || kind.as_deref() != expected) {
+        return Err(problem(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ErrorCode::Unsupported,
+            why,
+        )
+        .into());
+    }
+    let Ok(body) = to_bytes(body, daemon.limits.body_bytes).await else {
+        return Err(problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::Malformed,
+            "the body is larger than a body may be, or did not arrive",
+        )
+        .into());
+    };
+    let fields = match (posted, kind.as_deref()) {
+        (false, _) => form(asked.uri.query().unwrap_or_default().as_bytes()),
+        (true, Some(JSON)) => json_fields(&body),
+        (true, _) => form(&body),
+    };
+    let Some(fields) = fields else {
+        let detail = if posted {
+            "the body is no form and no JSON object"
+        } else {
+            "the address holds no fields"
+        };
+        return Err(Problem::of(ErrorCode::Malformed, detail).into());
+    };
+    Ok((asked, body, fields))
+}
+
+/// Answers a carrier that asks what follows a stream that is over:
+/// that the call ends. It is signed as the carrier signs.
+pub(crate) async fn done(
+    State(daemon): State<Arc<Shared>>,
+    Path(named): Path<String>,
+    request: Request,
+) -> Result<Response, Refused> {
+    let (carrier, telephony, answering) = daemon.answers(&named)?;
+    let Some(answer) = carrier.after_its_stream() else {
+        return Err(no_carrier().into());
+    };
+    let (asked, body, _) = asked_with_fields(&daemon, carrier, request).await?;
+    let url = telephony.asked_at("https", asked.uri.path(), asked.uri.query());
+    let headers = headers_of(&asked.headers);
+    let signed = Asked {
+        url: &url,
+        headers: &headers,
+        form: &[],
+        body: &body,
+        at: SystemTime::now(),
+    };
+    carrier
+        .verify(&answering.secret, &signed)
+        .map_err(|unverified| not_the_carriers(unverified.to_string()))?;
+    let mut response = (StatusCode::OK, answer.body).into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(answer.content_type));
+    Ok(response)
+}
+
 /// Answers a carrier that asks for the stream of a call: the connection
 /// becomes a WebSocket, and the call is heard from there on.
 pub(crate) async fn stream(
@@ -482,7 +627,9 @@ pub(crate) async fn stream(
     if daemon.is_draining() {
         return Err(Shared::busy().into());
     }
-    if request.uri().query().is_some() {
+    // What a stream says is in its address only for a carrier that
+    // carries it there.
+    if request.uri().query().is_some() && !carrier.says_in_its_address() {
         let detail = "the address of a stream says nothing: which call it is of is said as it \
                       begins";
         return Err(Problem::of(ErrorCode::Malformed, detail).into());
@@ -502,7 +649,16 @@ pub(crate) async fn stream(
         }
         telephony.say_unsigned(carrier, &unverified.to_string());
     }
-    let (upgraded, answer) = line::becomes_a_websocket(&mut request, None);
+    // The subprotocol a carrier asks for is agreed to, where it asks.
+    let offered = request.headers().get_all(SEC_WEBSOCKET_PROTOCOL);
+    let offered: Vec<&str> = offered
+        .iter()
+        .filter_map(|named| named.to_str().ok())
+        .collect();
+    let protocol = carrier
+        .subprotocol()
+        .filter(|protocol| ws::offers(offered.iter().copied(), protocol));
+    let (upgraded, answer) = line::becomes_a_websocket(&mut request, protocol);
     if let Some(upgraded) = upgraded {
         tokio::spawn(serve(Arc::clone(&daemon), carrier, upgraded));
     }
@@ -536,6 +692,7 @@ async fn serve(daemon: Arc<Shared>, carrier: Carrier, upgraded: OnUpgrade) {
 #[cfg(test)]
 mod tests {
 
+    use waveport_adapter_kit::secret::Secret;
     use waveport_ports::journal::SessionId;
     use waveport_transport_telephony_ws::{AskedAbout, Carrier};
 
@@ -576,7 +733,8 @@ mod tests {
             call: "CA1",
             account: None,
         };
-        let answer = Carrier::Twilio.answer("wss://voice.example/stream", about, &[]);
+        let key = Secret::new("a-made-up-token");
+        let answer = Carrier::Twilio.answer("wss://voice.example/stream", about, &key, &[]);
         Answered {
             session: SessionId(session),
             answer: answer.unwrap(),

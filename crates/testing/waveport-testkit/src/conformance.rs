@@ -26,7 +26,7 @@ use bytes::Bytes;
 use waveport_domain::event::Key;
 use waveport_domain::ids::{Epoch, GenId, OpTag, ParticipantId};
 use waveport_domain::time::{MediaDur, MediaSpan, MediaTime};
-use waveport_ports::audio::{AudioRef, Codec, Rate};
+use waveport_ports::audio::{AudioRef, Codec, Law, Rate};
 use waveport_ports::error::PortError;
 use waveport_ports::journal::{Batch, Journal, JournalError, Seq, SessionId, Snapshot};
 use waveport_ports::llm::{Finish, Llm, LlmEvent, LlmRequest, LlmRx, Usage};
@@ -906,7 +906,7 @@ pub async fn transport_speaks<F: FarEnd>(
         sent.extend(line.send(audio, tag(1), at, fill, fill == 3)?);
     }
     let (first, heard) = line.far_hears_run(far, FarHeard::Ends).await?;
-    if heard != sent {
+    if !heard_as_sent(audio.outbound, &heard, &sent) {
         return broken("the audio of a response arrives in order, and as it was sent");
     }
 
@@ -971,10 +971,27 @@ pub async fn transport_speaks<F: FarEnd>(
     if third == first {
         return broken("two responses are not known to the far end by one number");
     }
-    if heard != last {
+    if !heard_as_sent(audio.outbound, &heard, &last) {
         return broken("the audio of a response arrives in order, and as it was sent");
     }
     Ok(())
+}
+
+/// Whether what a far end heard of a response is what was sent of it:
+/// that, and after it nothing but silence of `codec`, with which a
+/// transport makes up the last piece of a response for a far end that
+/// takes none shorter.
+fn heard_as_sent(codec: Codec, heard: &[u8], sent: &[u8]) -> bool {
+    let quiet: &[u8] = match codec {
+        Codec::Pcm(_) => &[0],
+        Codec::G711(Law::Mu) => &[0xff],
+        Codec::G711(Law::A) => &[0xd5],
+        // Opus has no byte that is silence, so nothing is made up.
+        Codec::Opus => &[],
+    };
+    heard
+        .strip_prefix(sent)
+        .is_some_and(|after| after.iter().all(|byte| quiet.contains(byte)))
 }
 
 /// Ends a session on a transport: sends a last response, and has the
@@ -1041,8 +1058,8 @@ pub async fn transport_says_goodbye<F: FarEnd>(
             return broken(format!("the far end failed at hearing a goodbye: {error}"));
         }
     }
-    if let Some(sent) = sent
-        && (heard != sent || !ended)
+    if let (Some(sent), Some(audio)) = (sent, caps.audio)
+        && (!heard_as_sent(audio.outbound, &heard, &sent) || !ended)
     {
         return broken("what a session sent before it ended arrives before the goodbye");
     }
@@ -1259,4 +1276,27 @@ pub async fn journal_session(journal: &dyn Journal, session: SessionId) -> Resul
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use waveport_ports::audio::{Codec, Law, Rate};
+
+    use super::heard_as_sent;
+
+    #[test]
+    fn what_was_heard_is_what_was_sent_and_silence_after_it() {
+        let pcm = Codec::Pcm(Rate::Hz16000);
+        assert!(heard_as_sent(pcm, &[1, 2], &[1, 2]));
+        assert!(heard_as_sent(pcm, &[1, 2, 0, 0], &[1, 2]));
+        for noise in [&[1, 2, 0, 7][..], &[1, 2, 0xff], &[1], &[2, 1], &[]] {
+            assert!(!heard_as_sent(pcm, noise, &[1, 2]), "{noise:?}");
+        }
+        // What is silence is the codec's.
+        assert!(heard_as_sent(Codec::G711(Law::Mu), &[9, 0xff], &[9]));
+        assert!(!heard_as_sent(Codec::G711(Law::Mu), &[9, 0], &[9]));
+        assert!(heard_as_sent(Codec::G711(Law::A), &[9, 0xd5], &[9]));
+        assert!(!heard_as_sent(Codec::Opus, &[9, 0], &[9]));
+        assert!(heard_as_sent(Codec::Opus, &[9], &[9]));
+    }
 }

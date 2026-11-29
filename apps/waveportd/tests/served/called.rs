@@ -445,31 +445,41 @@ fn signed_as(
     carrier.signed(key, &asking)
 }
 
-/// `daemon` is asked about `ringing`, a call of `carrier`'s, signed with
-/// `key`, and the call is brought to its stream and goes as every
-/// session of the agent goes.
+/// `daemon` is asked about `ringing`, a call of `carrier`'s, as the
+/// carrier asks, signed with `key`, and the call is brought to its
+/// stream and goes as every session of the agent goes.
 async fn answers_a_call_of(daemon: &Served, carrier: Carrier, key: &Secret, ringing: Ringing) {
     let voice = format!("/v1/telephony/{carrier}/voice");
-    let stream = format!("/v1/telephony/{carrier}/stream");
     assert!(
         daemon
             .noted(&format!("calls of {carrier} are answered"))
             .await
             .contains(&format!("https://voice.example{voice}"))
     );
+    let asks = ringing.asks(carrier);
+    let path = if asks.query.is_empty() {
+        voice.clone()
+    } else {
+        format!("{voice}?{}", asks.query)
+    };
+    let asked_at = format!("{PUBLIC}{path}");
+    // A form is signed as its fields, the rest as the body they are in
+    // or the address.
     let form = ringing.form(carrier);
-    let body = posted(&form);
-    let asked_at = format!("{PUBLIC}{voice}");
-    let signed = signed_as(carrier, key, &asked_at, &form, body.as_bytes());
-    let mut headers = vec![
-        ("Host", "voice.example"),
-        ("Content-Type", "application/x-www-form-urlencoded"),
-    ];
+    let form = if asks.content_type == Some("application/x-www-form-urlencoded") {
+        &form[..]
+    } else {
+        &[]
+    };
+    let signed = signed_as(carrier, key, &asked_at, form, asks.body.as_bytes());
+    let mut headers = vec![("Host", "voice.example")];
+    headers.extend(asks.content_type.map(|kind| ("Content-Type", kind)));
+    let body = (!asks.body.is_empty()).then_some(asks.body.as_str());
     // Asked without its signature, it is refused.
-    let unsigned = ask(&daemon.address, "POST", &voice, &headers, Some(&body)).await;
+    let unsigned = ask(&daemon.address, asks.method, &path, &headers, body).await;
     assert_eq!(unsigned.status, 403, "{carrier}: {unsigned:?}");
     headers.extend(signed.iter().map(|(name, value)| (*name, value.as_str())));
-    let answer = ask(&daemon.address, "POST", &voice, &headers, Some(&body)).await;
+    let answer = ask(&daemon.address, asks.method, &path, &headers, body).await;
     assert_eq!(
         answer.status,
         200,
@@ -477,30 +487,35 @@ async fn answers_a_call_of(daemon: &Served, carrier: Carrier, key: &Secret, ring
         daemon.errors()
     );
     assert_eq!(answer.header("cache-control"), Some("no-store"));
+    let kind = match carrier {
+        Carrier::Telnyx | Carrier::Plivo => "text/xml; charset=utf-8",
+        _ => "application/json",
+    };
+    assert_eq!(answer.header("content-type"), Some(kind), "{carrier}");
     let answered = Answered::read(carrier, &answer.body).unwrap();
-    assert_eq!(answered.stream, format!("wss://voice.example{stream}"));
+    let stream = format!("/v1/telephony/{carrier}/stream");
+    let at = answered
+        .stream
+        .strip_prefix("wss://voice.example")
+        .unwrap_or_else(|| panic!("{carrier}: the stream is elsewhere: {}", answered.stream));
+    assert!(at.starts_with(&stream), "{carrier}: {at}");
 
     // The carrier brings the call to that stream, and signs the
     // request for it, which this daemon asks of it.
-    let signed_for = format!("wss://voice.example{stream}");
-    let unsigned = Sim::connects(
-        carrier,
-        &format!("ws://{}{stream}", daemon.address),
-        &[],
-        ringing.clone(),
-    )
-    .await;
+    let address = format!("ws://{}{at}", daemon.address);
+    let unsigned = Sim::connects(carrier, &address, &[], ringing.clone()).await;
     assert!(
         unsigned.is_err(),
         "{carrier}: a stream that is not signed is let in"
     );
-    let signed = signed_as(carrier, key, &signed_for, &[], &[]);
+    let signed = signed_as(carrier, key, &answered.stream, &[], &[]);
     let signed: Vec<(&str, &str)> = signed
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
         .collect();
-    let at = format!("ws://{}{stream}", daemon.address);
-    let mut sim = Sim::connects(carrier, &at, &signed, ringing).await.unwrap();
+    let mut sim = Sim::connects(carrier, &address, &signed, ringing)
+        .await
+        .unwrap();
     sim.begins(&answered.parameters).await.unwrap();
     let made = sessions(daemon).await;
     let [name] = made.as_slice() else {
@@ -520,18 +535,82 @@ async fn answers_a_call_of(daemon: &Served, carrier: Carrier, key: &Secret, ring
     let all = format!("{carrier}: {heard:?}\n{}", daemon.errors());
     let told = facts_of(&events.rest().await);
     assert_eq!(conversation(&told), AS_EVER, "{all}");
-    // 0.4 s of a greeting and 1.2 s of an answer, at 16 kHz.
-    assert_eq!(heard.played, 25_600, "{all}");
+    // 0.4 s of a greeting and 1.2 s of an answer, at 16 kHz: more where
+    // the last piece of a response is made up with silence.
+    assert!(heard.played >= 25_600, "{all}");
     assert!(heard.loud > 16_000, "{all}");
     assert_eq!(sim.complaints(), [] as [String; 0], "{all}");
     assert_eq!(settled(daemon, 0).await, [] as [String; 0], "{all}");
 }
 
+/// The variables a daemon of these tests finds the secrets of Vonage,
+/// Exotel and jambonz in, and the secrets, made up.
+const VONAGE_SECRET_ENV: &str = "A_VONAGE_SECRET";
+const VONAGE_SECRET: &str = "a-made-up-signature-secret";
+const EXOTEL_PASSWORD_ENV: &str = "AN_EXOTEL_PASSWORD";
+const EXOTEL_PASSWORD: &str = "a-made-up-password";
+const JAMBONZ_SECRET_ENV: &str = "A_JAMBONZ_SECRET";
+const JAMBONZ_SECRET: &str = "a-made-up-webhook-secret";
+
+/// jambonz asks `daemon` what follows a stream that is over, and is told
+/// that the call ends, as it signs; and a body that is not what its
+/// carrier posts is refused.
+async fn asks_what_follows_and_posts_as_its_carrier_posts(daemon: &Served) {
+    // jambonz asks what follows a stream that is over, and is told that
+    // the call ends; it signs that request too.
+    let done = "/v1/telephony/jambonz/done";
+    let body = r#"{"call_sid":"c","digits":""}"#;
+    let mut headers = vec![
+        ("Host", "voice.example"),
+        ("Content-Type", "application/json"),
+    ];
+    let refused = ask(&daemon.address, "POST", done, &headers, Some(body)).await;
+    assert_eq!(refused.status, 403, "{refused:?}");
+    let key = Secret::new(JAMBONZ_SECRET);
+    let signed = signed_as(
+        Carrier::Jambonz,
+        &key,
+        &format!("{PUBLIC}{done}"),
+        &[],
+        body.as_bytes(),
+    );
+    headers.extend(signed.iter().map(|(name, value)| (*name, value.as_str())));
+    let after = ask(&daemon.address, "POST", done, &headers, Some(body)).await;
+    assert_eq!(
+        (after.status, after.body.as_str()),
+        (200, r#"[{"verb":"hangup"}]"#)
+    );
+    // Exotel asks with a GET, and a body posted in its name is refused.
+    let exotel = [
+        ("Host", "voice.example"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+    ];
+    let posted = ask(
+        &daemon.address,
+        "POST",
+        "/v1/telephony/exotel/voice",
+        &exotel,
+        Some("CallSid=c"),
+    )
+    .await;
+    assert_eq!(posted.status, 415, "{posted:?}");
+    // Another carrier asks nothing there.
+    let elsewhere = ask(
+        &daemon.address,
+        "POST",
+        "/v1/telephony/telnyx/done",
+        &headers,
+        Some(body),
+    )
+    .await;
+    assert_eq!(elsewhere.status, 404, "{elsewhere:?}");
+}
+
 #[tokio::test]
-async fn one_agent_answers_the_calls_of_telnyx_and_plivo() {
-    // Both carry 16 kHz to the caller, which is what the synthesiser is
-    // asked for.
-    let providers = Providers::start(&[Rate::Hz16000, Rate::Hz16000], 0).await;
+async fn one_agent_answers_the_calls_of_every_carrier() {
+    // Each carries 16 kHz to the caller but Twilio, whose calls the test
+    // before this one makes; that is what the synthesiser is asked for.
+    let providers = Providers::start(&[Rate::Hz16000; 5], 0).await;
     let (seed, public) = telnyx_keys();
     let more = format!(
         "[telephony.telnyx]\n\
@@ -541,6 +620,19 @@ async fn one_agent_answers_the_calls_of_telnyx_and_plivo() {
          [telephony.plivo]\n\
          agent = \"desk\"\n\
          token_env = \"{PLIVO_TOKEN_ENV}\"\n\
+         signed_streams = true\n\
+         [telephony.vonage]\n\
+         agent = \"desk\"\n\
+         secret_env = \"{VONAGE_SECRET_ENV}\"\n\
+         signed_streams = true\n\
+         [telephony.exotel]\n\
+         agent = \"desk\"\n\
+         username = \"made-up\"\n\
+         password_env = \"{EXOTEL_PASSWORD_ENV}\"\n\
+         signed_streams = true\n\
+         [telephony.jambonz]\n\
+         agent = \"desk\"\n\
+         secret_env = \"{JAMBONZ_SECRET_ENV}\"\n\
          signed_streams = true\n",
         public.expose()
     );
@@ -548,17 +640,31 @@ async fn one_agent_answers_the_calls_of_telnyx_and_plivo() {
     let daemon = Served::start(
         &desk(),
         &config,
-        &[(TOKEN_ENV, TOKEN), (PLIVO_TOKEN_ENV, PLIVO_TOKEN)],
+        &[
+            (TOKEN_ENV, TOKEN),
+            (PLIVO_TOKEN_ENV, PLIVO_TOKEN),
+            (VONAGE_SECRET_ENV, VONAGE_SECRET),
+            (EXOTEL_PASSWORD_ENV, EXOTEL_PASSWORD),
+            (JAMBONZ_SECRET_ENV, JAMBONZ_SECRET),
+        ],
     )
     .await;
-    let plivo = Secret::new(PLIVO_TOKEN);
-    for (n, (carrier, key)) in [(Carrier::Telnyx, &seed), (Carrier::Plivo, &plivo)]
-        .into_iter()
-        .enumerate()
-    {
+    let keys = [
+        (Carrier::Telnyx, seed),
+        (Carrier::Plivo, Secret::new(PLIVO_TOKEN)),
+        (Carrier::Vonage, Secret::new(VONAGE_SECRET)),
+        (
+            Carrier::Exotel,
+            Secret::new(format!("made-up:{EXOTEL_PASSWORD}")),
+        ),
+        (Carrier::Jambonz, Secret::new(JAMBONZ_SECRET)),
+    ];
+    for (n, (carrier, key)) in keys.iter().enumerate() {
         let ringing = Ringing::made_up(u32::try_from(n).unwrap() + 10);
-        answers_a_call_of(&daemon, carrier, key, ringing).await;
+        answers_a_call_of(&daemon, *carrier, key, ringing).await;
     }
+
+    asks_what_follows_and_posts_as_its_carrier_posts(&daemon).await;
     assert!(
         !daemon.errors().contains("could not"),
         "{}",
