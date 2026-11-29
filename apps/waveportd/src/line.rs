@@ -33,8 +33,8 @@ use axum::response::{IntoResponse, Response};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use waveport_adapter_kit::ws::{self, WsConn};
-use waveport_assembly::ResumeToken;
 use waveport_assembly::shown::{self, Asked, Follower, Position};
+use waveport_assembly::{ResumeToken, Stack, Told};
 use waveport_domain::ids::ParticipantId;
 use waveport_ports::control::SessionInput;
 use waveport_ports::journal::SessionId;
@@ -352,37 +352,79 @@ pub(crate) async fn seated(daemon: &Arc<Shared>, caller: Caller, offered: Option
     // What the tools were given and what they answered is for whoever
     // holds a control key, which no client does.
     let wanted = caller.hello().features.iter().map(String::as_str);
-    let asked = Asked::of(wanted, false);
-    let position = back.as_ref().map(|resume| Position {
-        life: resume.life,
-        seen: resume.seen,
-    });
-    let Some((link, life)) = daemon.on_line(id, caller, back.as_ref(), asked).await else {
+    let telling = Telling {
+        asked: Asked::of(wanted, false),
+        since: back.as_ref().map(|resume| {
+            Since::Said(Position {
+                life: resume.life,
+                seen: resume.seen,
+            })
+        }),
+    };
+    let Some((link, follower)) = daemon.on_line(id, caller, back.as_ref(), telling).await else {
         return;
     };
-    tells(daemon, id, life, asked, link, position).await;
+    tells(daemon, id, link, follower).await;
 }
 
-/// Tells the client on one connection of the session `id`, which is in
-/// the life `life`, what the session does, and does what the client
-/// asks that its line cannot. `back` is where a client that came back
-/// was.
+/// What a caller on a line is told of its session beyond the facts,
+/// and from where.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Telling {
+    /// What it asked to be told.
+    pub(crate) asked: Asked,
+    /// Where it goes on from. `None`: from the first fact the session
+    /// holds, or from its beginning if it is started for this caller.
+    pub(crate) since: Option<Since>,
+}
+
+/// Where a caller goes on from in what its session tells.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Since {
+    /// Where a client that came back says it was.
+    Said(Position),
+    /// The last fact the session had made when a far end came that
+    /// cannot say where it was: it is told what happens after that, in
+    /// the life the session is in.
+    Made(u64),
+}
+
+impl Telling {
+    /// Begins to follow the session `id`, in its life `life`, for the
+    /// caller. `told` is what the session tells from its beginning, if
+    /// it was started for this caller.
+    ///
+    /// Whoever puts the caller on the line does this first: a session
+    /// meets its caller as soon as the caller is on its line, and what
+    /// it then says, a greeting among it, is told once and to whoever
+    /// follows it by then. A follower that came after would be sent the
+    /// facts it came to, and not what was said as it was said.
+    pub(crate) fn begin(
+        self,
+        stack: &Stack,
+        id: SessionId,
+        life: u64,
+        told: Option<Told>,
+    ) -> Follower {
+        let position = self.since.map(|since| match since {
+            Since::Said(position) => position,
+            Since::Made(seen) => Position { life, seen },
+        });
+        Follower::begin(stack, id, life, self.asked, told, position)
+    }
+}
+
+/// Tells the client on one connection of the session `id` what the
+/// session does, as `follower` follows it, and does what the client
+/// asks that its line cannot.
 ///
 /// It ends with the connection, with the session, whose goodbye follows
 /// what was told here, or with the daemon, which says that it is going
 /// away: the session is kept, and its client comes back to the daemon
 /// that is started next.
-pub(crate) async fn tells(
-    daemon: &Shared,
-    id: SessionId,
-    life: u64,
-    asked: Asked,
-    mut link: Link,
-    back: Option<Position>,
-) {
+pub(crate) async fn tells(daemon: &Shared, id: SessionId, mut link: Link, mut follower: Follower) {
     let stack = &daemon.stack;
     let mut going = daemon.going();
-    let mut follower = Follower::begin(stack, id, life, asked, None, back);
     loop {
         tokio::select! {
             () = raised(&mut going) => {

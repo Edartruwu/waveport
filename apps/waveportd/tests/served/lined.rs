@@ -183,6 +183,39 @@ async fn a_client_on_a_line_writes_and_is_answered() {
     );
 }
 
+#[tokio::test]
+async fn a_client_is_told_the_greeting_as_it_is_said() {
+    let llm = HttpServer::start(Vec::new()).await;
+    let daemon = Served::start(&desk(), &config(&llm, ""), &[]).await;
+    let address = format!("ws://{}", daemon.address);
+    // A session that was made runs from when its client is on the line,
+    // and greets it at once. Whoever tells the client what the session
+    // does is there before then: what is said is told as it is said,
+    // and not only as the fact it comes to, which anybody is sent who
+    // follows later. A session of text greets in the step its client
+    // joins, and many clients at once keep the daemon busy, so that a
+    // follower that came after the client would miss some greetings.
+    let greets = (0..50).map(|_| async {
+        let (_, token) = daemon.session().await;
+        let mut client = Client::connect(&address, &hello(&token), SOON)
+            .await
+            .unwrap();
+        let greeted = until(&mut client, said("Good morning.")).await;
+        client.bye().await;
+        greeted
+    });
+    for greeted in futures_util::future::join_all(greets).await {
+        let told: Vec<&str> = greeted
+            .iter()
+            .filter_map(|heard| match heard {
+                Heard::Told(News::Said { text, .. }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["Good morning."], "{greeted:#?}");
+    }
+}
+
 /// The address a client connects to `daemon` at.
 fn line_of(daemon: &Served) -> String {
     format!("ws://{}", daemon.address)
