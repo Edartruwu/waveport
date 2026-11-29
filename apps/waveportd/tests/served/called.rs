@@ -17,8 +17,8 @@ use waveport_protocol::client::v1::{AudioFormat, ByeReason, Codec, Fact};
 use waveport_testkit::servers::{HttpAnswer, HttpServer, WsServer, WsStep};
 use waveport_testkit::speech;
 use waveport_testkit::stand_in::{HEARD, SAID, greeted_at, spoken_at};
-use waveport_transport_telephony_ws::Carrier;
-use waveport_transport_telephony_ws::sim::{Answered, Ringing, Sent, Sim};
+use waveport_transport_telephony_ws::sim::{Answered, Ringing, Sent, Sim, telnyx_keys};
+use waveport_transport_telephony_ws::{Asking, Carrier};
 use waveport_transport_websocket::{Client, Hello};
 
 use crate::aloud::{assets, talks};
@@ -209,7 +209,7 @@ async fn posts_as(
     signed_for: &str,
     kind: &str,
 ) -> Answer {
-    let signature = TWILIO.sign(&Secret::new(token), signed_for, form);
+    let signature = twilio_signature(&Secret::new(token), signed_for, form);
     let headers = [
         ("Host", "voice.example"),
         ("Content-Type", kind),
@@ -223,6 +223,24 @@ async fn posts_as(
         Some(&posted(form)),
     )
     .await
+}
+
+/// What Twilio signs a request to `url` with `form` with, for the
+/// account whose token is `token`.
+fn twilio_signature(token: &Secret, url: &str, form: &[(String, String)]) -> String {
+    let asking = Asking {
+        url,
+        form,
+        body: &[],
+        at: std::time::SystemTime::now(),
+        nonce: "",
+    };
+    let signed = TWILIO.signed(token, &asking);
+    signed
+        .into_iter()
+        .map(|(_, signature)| signature)
+        .next()
+        .unwrap()
 }
 
 /// Asks the daemon what to do with `ringing`, as Twilio does.
@@ -250,7 +268,7 @@ fn read(answer: &Answer) -> Answered {
 async fn connects(daemon: &Served, ringing: Ringing, signed: bool) -> Sim {
     let at = format!("ws://{}{STREAM}", daemon.address);
     let signed_for = format!("wss://voice.example{STREAM}");
-    let signature = TWILIO.sign(&Secret::new(TOKEN), &signed_for, &[]);
+    let signature = twilio_signature(&Secret::new(TOKEN), &signed_for, &[]);
     let headers = [("x-twilio-signature", signature.as_str())];
     let headers = if signed { &headers[..] } else { &[] };
     Sim::connects(TWILIO, &at, headers, ringing).await.unwrap()
@@ -308,9 +326,33 @@ struct OnThePhone {
 /// long as the call lasts or until `enough`, and the carrier plays what
 /// it holds at the pace it is heard.
 async fn on_the_telephone(sim: &mut Sim, speech: &[i16], enough: impl Fn() -> bool) -> OnThePhone {
-    let mut said = vec![0_u8; speech.len()];
-    g711::encode(Law::Mu, speech, &mut said);
-    let mut pieces = said.chunks(PIECE);
+    on_a_carrier_s_line(sim, TWILIO, speech, enough).await
+}
+
+/// The same, on a line of `carrier`'s, whose audio is µ-law at 8 kHz or
+/// samples of two bytes at 16 kHz.
+async fn on_a_carrier_s_line(
+    sim: &mut Sim,
+    carrier: Carrier,
+    speech: &[i16],
+    enough: impl Fn() -> bool,
+) -> OnThePhone {
+    let linear = carrier != TWILIO;
+    // 20 ms of samples, and of bytes.
+    let (samples, bytes) = if linear { (320, 640) } else { (PIECE, PIECE) };
+    let said: Vec<u8> = if linear {
+        speech
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect()
+    } else {
+        let mut said = vec![0_u8; speech.len()];
+        g711::encode(Law::Mu, speech, &mut said);
+        said
+    };
+    // Silence, as each writes it.
+    let quiet = if linear { 0 } else { 0xff_u8 };
+    let mut pieces = said.chunks(bytes);
     let mut heard = OnThePhone::default();
     let mut due = tokio::time::Instant::now();
     loop {
@@ -321,22 +363,28 @@ async fn on_the_telephone(sim: &mut Sim, speech: &[i16], enough: impl Fn() -> bo
             Err(_) if enough() => return heard,
             Err(_) => {
                 due += Duration::from_millis(20);
-                // Silence, as µ-law writes it, once the question is
-                // asked.
-                let mut piece = [0xff_u8; PIECE];
+                // Silence once the question is asked.
+                let mut piece = vec![quiet; bytes];
                 if let Some(next) = pieces.next() {
                     piece[..next.len()].copy_from_slice(next);
                 }
                 if sim.says(&piece).await.is_err() {
                     return heard;
                 }
-                let Ok(played) = sim.plays(PIECE).await else {
+                let Ok(played) = sim.plays(samples).await else {
                     return heard;
                 };
-                let mut pcm = [0_i16; PIECE];
-                let samples = g711::decode(Law::Mu, &played, &mut pcm);
-                heard.played += samples;
-                heard.loud += pcm[..samples]
+                let pcm: Vec<i16> = if linear {
+                    let (pairs, _) = played.as_chunks::<2>();
+                    pairs.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
+                } else {
+                    let mut pcm = vec![0_i16; played.len()];
+                    let decoded = g711::decode(Law::Mu, &played, &mut pcm);
+                    pcm.truncate(decoded);
+                    pcm
+                };
+                heard.played += pcm.len();
+                heard.loud += pcm
                     .iter()
                     .filter(|sample| sample.unsigned_abs() > 1_000)
                     .count();
@@ -370,6 +418,152 @@ fn facts_of(events: &[Event]) -> Vec<Fact> {
             _ => None,
         })
         .collect()
+}
+
+/// The variable a daemon of these tests finds Plivo's token in.
+const PLIVO_TOKEN_ENV: &str = "A_PLIVO_TOKEN";
+
+/// A token of Plivo's, made up.
+const PLIVO_TOKEN: &str = "a-made-up-token-of-plivo";
+
+/// What `carrier` adds to a request to `url` with `form`, written as
+/// `body`, to sign it for the account `key` is of.
+fn signed_as(
+    carrier: Carrier,
+    key: &Secret,
+    url: &str,
+    form: &[(String, String)],
+    body: &[u8],
+) -> Vec<(&'static str, String)> {
+    let asking = Asking {
+        url,
+        form,
+        body,
+        at: std::time::SystemTime::now(),
+        nonce: "31415926535897932384",
+    };
+    carrier.signed(key, &asking)
+}
+
+/// `daemon` is asked about `ringing`, a call of `carrier`'s, signed with
+/// `key`, and the call is brought to its stream and goes as every
+/// session of the agent goes.
+async fn answers_a_call_of(daemon: &Served, carrier: Carrier, key: &Secret, ringing: Ringing) {
+    let voice = format!("/v1/telephony/{carrier}/voice");
+    let stream = format!("/v1/telephony/{carrier}/stream");
+    assert!(
+        daemon
+            .noted(&format!("calls of {carrier} are answered"))
+            .await
+            .contains(&format!("https://voice.example{voice}"))
+    );
+    let form = ringing.form(carrier);
+    let body = posted(&form);
+    let asked_at = format!("{PUBLIC}{voice}");
+    let signed = signed_as(carrier, key, &asked_at, &form, body.as_bytes());
+    let mut headers = vec![
+        ("Host", "voice.example"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+    ];
+    // Asked without its signature, it is refused.
+    let unsigned = ask(&daemon.address, "POST", &voice, &headers, Some(&body)).await;
+    assert_eq!(unsigned.status, 403, "{carrier}: {unsigned:?}");
+    headers.extend(signed.iter().map(|(name, value)| (*name, value.as_str())));
+    let answer = ask(&daemon.address, "POST", &voice, &headers, Some(&body)).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{carrier}: {answer:?} {}",
+        daemon.errors()
+    );
+    assert_eq!(answer.header("cache-control"), Some("no-store"));
+    let answered = Answered::read(carrier, &answer.body).unwrap();
+    assert_eq!(answered.stream, format!("wss://voice.example{stream}"));
+
+    // The carrier brings the call to that stream, and signs the
+    // request for it, which this daemon asks of it.
+    let signed_for = format!("wss://voice.example{stream}");
+    let unsigned = Sim::connects(
+        carrier,
+        &format!("ws://{}{stream}", daemon.address),
+        &[],
+        ringing.clone(),
+    )
+    .await;
+    assert!(
+        unsigned.is_err(),
+        "{carrier}: a stream that is not signed is let in"
+    );
+    let signed = signed_as(carrier, key, &signed_for, &[], &[]);
+    let signed: Vec<(&str, &str)> = signed
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let at = format!("ws://{}{stream}", daemon.address);
+    let mut sim = Sim::connects(carrier, &at, &signed, ringing).await.unwrap();
+    sim.begins(&answered.parameters).await.unwrap();
+    let made = sessions(daemon).await;
+    let [name] = made.as_slice() else {
+        panic!("a call that is answered has a session, and the others are over: {made:?}");
+    };
+    let mut events = follows(daemon, name).await;
+
+    let rate = Rate::Hz16000;
+    let question = speech::framed(rate, 2_000, &speech::what_time_is_it(rate), 600);
+    let heard = tokio::time::timeout(
+        Duration::from_secs(60),
+        on_a_carrier_s_line(&mut sim, carrier, &question, || false),
+    )
+    .await;
+    let heard =
+        heard.unwrap_or_else(|_| panic!("{carrier}: the call did not end: {}", daemon.errors()));
+    let all = format!("{carrier}: {heard:?}\n{}", daemon.errors());
+    let told = facts_of(&events.rest().await);
+    assert_eq!(conversation(&told), AS_EVER, "{all}");
+    // 0.4 s of a greeting and 1.2 s of an answer, at 16 kHz.
+    assert_eq!(heard.played, 25_600, "{all}");
+    assert!(heard.loud > 16_000, "{all}");
+    assert_eq!(sim.complaints(), [] as [String; 0], "{all}");
+    assert_eq!(settled(daemon, 0).await, [] as [String; 0], "{all}");
+}
+
+#[tokio::test]
+async fn one_agent_answers_the_calls_of_telnyx_and_plivo() {
+    // Both carry 16 kHz to the caller, which is what the synthesiser is
+    // asked for.
+    let providers = Providers::start(&[Rate::Hz16000, Rate::Hz16000], 0).await;
+    let (seed, public) = telnyx_keys();
+    let more = format!(
+        "[telephony.telnyx]\n\
+         agent = \"desk\"\n\
+         public_key = \"{}\"\n\
+         signed_streams = true\n\
+         [telephony.plivo]\n\
+         agent = \"desk\"\n\
+         token_env = \"{PLIVO_TOKEN_ENV}\"\n\
+         signed_streams = true\n",
+        public.expose()
+    );
+    let config = providers.config("", &more);
+    let daemon = Served::start(
+        &desk(),
+        &config,
+        &[(TOKEN_ENV, TOKEN), (PLIVO_TOKEN_ENV, PLIVO_TOKEN)],
+    )
+    .await;
+    let plivo = Secret::new(PLIVO_TOKEN);
+    for (n, (carrier, key)) in [(Carrier::Telnyx, &seed), (Carrier::Plivo, &plivo)]
+        .into_iter()
+        .enumerate()
+    {
+        let ringing = Ringing::made_up(u32::try_from(n).unwrap() + 10);
+        answers_a_call_of(&daemon, carrier, key, ringing).await;
+    }
+    assert!(
+        !daemon.errors().contains("could not"),
+        "{}",
+        daemon.errors()
+    );
 }
 
 /// How every session of the agent goes, whatever its far end is on.
@@ -712,7 +906,7 @@ async fn a_request_that_is_not_the_carrier_s_is_not_answered() {
     let elsewhere = format!("https://elsewhere.example{VOICE}");
     let moved = posts(&daemon, &form, TOKEN, &elsewhere).await;
     assert_eq!(moved.status, 403, "{moved:?}");
-    let signature = TWILIO.sign(&Secret::new(TOKEN), &asked_at, &form);
+    let signature = twilio_signature(&Secret::new(TOKEN), &asked_at, &form);
     let mut changed = form.clone();
     changed.push(("Extra".to_owned(), "1".to_owned()));
     let signed = [

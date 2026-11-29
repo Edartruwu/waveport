@@ -17,9 +17,11 @@ use bytes::Bytes;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 use waveport_adapter_kit::secret::Secret;
-use waveport_domain::event::Key;
+use waveport_ports::audio::{Codec, Law};
 
-use crate::{Asked, Heard, Malformed, Started, Unanswerable, Unverified};
+use crate::{
+    Asked, Asking, Heard, Malformed, Started, Unanswerable, Unverified, attribute, key_of,
+};
 
 /// The header a request of Twilio's is signed in.
 const SIGNATURE: &str = "x-twilio-signature";
@@ -112,6 +114,7 @@ pub(crate) fn read(text: &str) -> Result<Heard, Malformed> {
                 call: start.call_sid,
                 account: start.account_sid,
                 parameters: start.custom_parameters,
+                heard: Codec::G711(Law::Mu),
             })
         }
         Said::Media { media } => {
@@ -129,13 +132,7 @@ pub(crate) fn read(text: &str) -> Result<Heard, Malformed> {
                 .map_err(|_| Malformed::Audio)?;
             Heard::Audio(Bytes::from(audio))
         }
-        Said::Dtmf { dtmf } => {
-            let mut digits = dtmf.digit.chars();
-            match (digits.next().and_then(Key::from_char), digits.next()) {
-                (Some(key), None) => Heard::Key(key),
-                _ => Heard::Other,
-            }
-        }
+        Said::Dtmf { dtmf } => key_of(&dtmf.digit).map_or(Heard::Other, Heard::Key),
         Said::Mark { mark } => Heard::Mark(mark.name),
         Said::Stop {} => Heard::Stop,
         Said::Other => Heard::Other,
@@ -193,23 +190,6 @@ pub(crate) fn mark(stream: &str, name: &str) -> String {
 /// What Twilio holds and has not played is to be discarded.
 pub(crate) fn clear(stream: &str) -> String {
     written(&Sent::Clear { stream })
-}
-
-/// A value, written between the quotes of an attribute.
-fn attribute(value: &str, out: &mut String) -> Result<(), Unanswerable> {
-    for written in value.chars() {
-        match written {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            // Nothing a document may hold as it is.
-            other if other.is_control() => return Err(Unanswerable::Unwritable),
-            other => out.push(other),
-        }
-    }
-    Ok(())
 }
 
 /// The document a call is answered with: connect it to a stream at
@@ -270,6 +250,12 @@ pub(crate) fn signature(token: &Secret, url: &str, form: &[(String, String)]) ->
     );
     let tag = hmac::sign(&key, signed_text(url, form).as_bytes());
     STANDARD.encode(tag.as_ref())
+}
+
+/// The header Twilio signs `asking` with, for the account whose token is
+/// `token`.
+pub(crate) fn signed(token: &Secret, asking: &Asking<'_>) -> Vec<(&'static str, String)> {
+    vec![(SIGNATURE, signature(token, asking.url, asking.form))]
 }
 
 /// The address without what Twilio leaves out of it: a name and a
@@ -587,6 +573,7 @@ mod tests {
             headers,
             form,
             body: &[],
+            at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -713,6 +700,7 @@ mod tests {
             // Fields that somebody took the body for are not signed.
             form: &[("CallSid".to_owned(), "CA1".to_owned())],
             body,
+            at: std::time::SystemTime::UNIX_EPOCH,
         };
         assert_eq!(verify(&token, &whole), Ok(()));
         // Another body under the same address is not what was signed.
