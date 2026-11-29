@@ -11,8 +11,16 @@ targets = [
 ]
 
 [advisories]
-# Security advisories always fail. These settings cover the rest.
+# Security advisories always fail, but for one listed in `ignore`: each says
+# why it does not reach this code, and when it goes.
 yanked = "deny"
+ignore = [
+    # Until 6 December 2026, when curve25519-dalek 5.1.0 is a week old and
+    # mends it. 5.0.0 multiplies wrong on its AVX-512 backend, which nothing
+    # here builds; it is used through x25519-dalek, whose x-only
+    # multiplication the advisory says is not affected.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, not built; x25519-dalek unaffected; until curve25519-dalek 5.1.0 is a week old" },
+]
 # Unmaintained crates fail only when a workspace crate depends on them directly.
 unmaintained = "workspace"
 unsound = "all"
